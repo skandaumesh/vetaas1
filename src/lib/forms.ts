@@ -51,6 +51,12 @@ export interface FormSession {
   end?: string; // "12:30"
 }
 
+/** "Booking `sessions` sessions costs ₹`price` in all" — e.g. 2 for ₹350, 3 for ₹499. */
+export interface SessionBundle {
+  sessions: number;
+  price: number;
+}
+
 /** "Book `minSessions` or more sessions, get `percent`% off the whole booking." */
 export interface SessionDiscount {
   minSessions: number;
@@ -77,7 +83,15 @@ export interface FormDoc {
    * anything that only knows about one date still sees the start.
    */
   sessions?: FormSession[];
-  /** Multi-session events: money off for booking several sessions. */
+  /**
+   * Multi-session events: a set price for booking 2, 3… sessions. A count
+   * with no price here costs the per-session price times the count.
+   */
+  bundlePrices?: SessionBundle[];
+  /**
+   * Multi-session events, the other way to price them: a percentage off for
+   * booking several. A form uses one or the other, never both.
+   */
   sessionDiscounts?: SessionDiscount[];
   location?: string;
   locationNote?: string;
@@ -237,7 +251,25 @@ export function sessionDay(date: string, withYear = false): string {
 }
 
 /**
- * A form's discount rules, usable and in order: 2 sessions or more, 1–90%
+ * A form's set prices, usable and in order: for 2 to 100 sessions, ₹1 to
+ * ₹5,00,000, one price per count (the lower wins), fewest sessions first.
+ * Keep in sync with cleanBundles in functions/registrationEmail.js.
+ */
+export function cleanBundles(list?: SessionBundle[] | null): SessionBundle[] {
+  const best = new Map<number, number>();
+  for (const b of list ?? []) {
+    const n = Math.round(Number(b?.sessions));
+    const p = Math.round(Number(b?.price));
+    if (!Number.isFinite(n) || !Number.isFinite(p) || n < 2 || n > 100 || p < 1 || p > 500000) continue;
+    best.set(n, Math.min(best.get(n) ?? Infinity, p));
+  }
+  return [...best.entries()]
+    .map(([sessions, price]) => ({ sessions, price }))
+    .sort((a, b) => a.sessions - b.sessions);
+}
+
+/**
+ * A form's percentage rules, usable and in order: 2 sessions or more, 1–90%
  * off, one rule per session count (the bigger discount wins), fewest
  * sessions first. Keep in sync with cleanDiscounts in functions/registrationEmail.js.
  */
@@ -255,17 +287,24 @@ export function cleanDiscounts(list?: SessionDiscount[] | null): SessionDiscount
 }
 
 /**
- * What a booking of `count` sessions costs: the full price, the discount that
- * applies (the largest of the rules it qualifies for) and the total to pay,
- * in whole rupees.
+ * What booking `count` sessions costs, in whole rupees. A set price for that
+ * many sessions wins; otherwise the biggest percentage rule it qualifies for
+ * comes off; otherwise it's the per-session price times the count. `regular`
+ * is that last figure, to show what was saved.
  */
-export function sessionPrice(price: number, count: number, discounts?: SessionDiscount[] | null) {
-  const subtotal = Math.max(0, Math.round(price)) * Math.max(0, count);
+export function sessionPrice(
+  price: number,
+  count: number,
+  bundles?: SessionBundle[] | null,
+  discounts?: SessionDiscount[] | null
+) {
+  const regular = Math.max(0, Math.round(price)) * Math.max(0, count);
+  const set = cleanBundles(bundles).find((b) => b.sessions === count);
+  if (set) return { regular, total: set.price, bundled: true, percent: 0 };
   const percent = cleanDiscounts(discounts)
     .filter((d) => count >= d.minSessions)
     .reduce((top, d) => Math.max(top, d.percent), 0);
-  const total = Math.round((subtotal * (100 - percent)) / 100);
-  return { subtotal, percent, total };
+  return { regular, total: Math.round((regular * (100 - percent)) / 100), bundled: false, percent };
 }
 
 /** "11:00 AM – 12:30 PM" from a session's 24-hour times. */

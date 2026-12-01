@@ -17,6 +17,7 @@ import { getDownloadURL, ref as storageRef } from "firebase/storage";
 import { db, functions, storage } from "@/lib/firebase";
 import { useAdminAuth } from "@/components/admin/AdminGate";
 import { registrantEmail } from "@/lib/tickets";
+import { csvCell } from "@/lib/csv";
 import {
   bookedSessionIds,
   fileNameFromPath,
@@ -70,10 +71,6 @@ const fmtDateTime = (t?: { seconds: number }) =>
       })
     : "—";
 
-function csvEscape(value: string) {
-  if (/[",\n]/.test(value)) return `"${value.replace(/"/g, '""')}"`;
-  return value;
-}
 
 export default function FormResponsesPage() {
   const { user } = useAdminAuth();
@@ -200,9 +197,9 @@ export default function FormResponsesPage() {
         }),
       ];
       cells.push(fmtDateTime(r.createdAt));
-      return cells.map((c) => csvEscape(String(c))).join(",");
+      return cells.map(csvCell).join(",");
     });
-    const csv = [headers.map(csvEscape).join(","), ...rows].join("\n");
+    const csv = [headers.map(csvCell).join(","), ...rows].join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");

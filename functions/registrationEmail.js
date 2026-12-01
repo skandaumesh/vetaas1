@@ -138,7 +138,25 @@ function bookedSessions(form, response) {
 }
 
 /**
- * A form's discount rules, usable and in order. Mirrors cleanDiscounts in
+ * A form's set prices for booking several sessions, usable and in order.
+ * Mirrors cleanBundles in src/lib/forms.ts: 2–100 sessions, ₹1–₹5,00,000,
+ * the lower price per count.
+ */
+function cleanBundles(list) {
+  const best = new Map();
+  for (const b of Array.isArray(list) ? list : []) {
+    const n = Math.round(Number(b && b.sessions));
+    const p = Math.round(Number(b && b.price));
+    if (!Number.isFinite(n) || !Number.isFinite(p) || n < 2 || n > 100 || p < 1 || p > 500000) continue;
+    best.set(n, Math.min(best.has(n) ? best.get(n) : Infinity, p));
+  }
+  return [...best.entries()]
+    .map(([sessions, price]) => ({ sessions, price }))
+    .sort((a, b) => a.sessions - b.sessions);
+}
+
+/**
+ * A form's percentage rules, usable and in order. Mirrors cleanDiscounts in
  * src/lib/forms.ts: 2+ sessions, 1–90% off, the bigger discount per count.
  */
 function cleanDiscounts(list) {
@@ -154,14 +172,19 @@ function cleanDiscounts(list) {
     .sort((a, b) => a.minSessions - b.minSessions);
 }
 
-/** Mirrors sessionPrice in src/lib/forms.ts — the browser shows what this charges. */
-function sessionPrice(price, count, discounts) {
-  const subtotal = Math.max(0, Math.round(price)) * Math.max(0, count);
+/**
+ * Mirrors sessionPrice in src/lib/forms.ts — the browser shows what this
+ * charges. A set price for the count wins, then the best percentage rule,
+ * then the per-session price times the count.
+ */
+function sessionPrice(price, count, bundles, discounts) {
+  const regular = Math.max(0, Math.round(price)) * Math.max(0, count);
+  const set = cleanBundles(bundles).find((b) => b.sessions === count);
+  if (set) return { regular, total: set.price, bundled: true, percent: 0 };
   const percent = cleanDiscounts(discounts)
     .filter((d) => count >= d.minSessions)
     .reduce((top, d) => Math.max(top, d.percent), 0);
-  const total = Math.round((subtotal * (100 - percent)) / 100);
-  return { subtotal, percent, total };
+  return { regular, total: Math.round((regular * (100 - percent)) / 100), bundled: false, percent };
 }
 
 /** One session's timing, in the same shape as a one-date form's. */

@@ -25,6 +25,7 @@ import {
   FIELD_TYPE_LABELS,
   GRID_FIELD_TYPES,
   OPTION_FIELD_TYPES,
+  cleanBundles,
   cleanDiscounts,
   emptyField,
   formSessions,
@@ -36,6 +37,8 @@ import {
   type FormDoc,
   type FormField,
   type FormSession,
+  type SessionBundle,
+  type SessionDiscount,
 } from "@/lib/forms";
 import { formAsksForEmail } from "@/lib/tickets";
 import {
@@ -106,6 +109,16 @@ function eventDetailsFrom(
 
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
+/** The builder's typed set prices ({ "2": "350" }) as the stored shape. */
+const bundlesFrom = (typed: Record<string, string>): SessionBundle[] =>
+  Object.entries(typed)
+    .filter(([, price]) => String(price).trim() !== "")
+    .map(([sessions, price]) => ({ sessions: Number(sessions), price: Number(price) }));
+
+/** The builder's typed percentage rules as the stored shape. */
+const discountsFrom = (typed: { minSessions: string; percent: string }[]): SessionDiscount[] =>
+  typed.map((d) => ({ minSessions: Number(d.minSessions), percent: Number(d.percent) }));
+
 /** "2026-12-06" plus a week, for the next session's starting guess. */
 function weekAfter(date: string): string {
   if (!ISO_DAY.test(date)) return "";
@@ -142,8 +155,12 @@ export default function EditFormPage() {
   // session has always had, so older registrations keep pointing at it.
   const [firstSessionId, setFirstSessionId] = useState("main");
   const [moreSessions, setMoreSessions] = useState<FormSession[]>([]);
-  // "Book N or more sessions, get P% off" — kept as typed until saved.
+  // A set price for booking 2, 3… sessions, by count — kept as typed until saved.
+  const [bundlePrices, setBundlePrices] = useState<Record<string, string>>({});
+  // Or a percentage off for booking several: "2 or more sessions, 10% off".
   const [sessionDiscounts, setSessionDiscounts] = useState<{ minSessions: string; percent: string }[]>([]);
+  // Which of the two a paid series uses. Only that one is saved.
+  const [priceMode, setPriceMode] = useState<"set" | "percent">("set");
   const [location, setLocation] = useState("");
   const [locationNote, setLocationNote] = useState("");
   const [hostName, setHostName] = useState("");
@@ -185,7 +202,9 @@ export default function EditFormPage() {
       eventEnd,
       firstSessionId,
       moreSessions,
+      bundlePrices,
       sessionDiscounts,
+      priceMode,
       location,
       locationNote,
       hostName,
@@ -207,7 +226,9 @@ export default function EditFormPage() {
       eventEnd,
       firstSessionId,
       moreSessions,
+      bundlePrices,
       sessionDiscounts,
+      priceMode,
       location,
       locationNote,
       hostName,
@@ -232,7 +253,9 @@ export default function EditFormPage() {
     setEventEnd(w.eventEnd);
     setFirstSessionId(w.firstSessionId ?? "main");
     setMoreSessions(w.moreSessions ?? []);
+    setBundlePrices(w.bundlePrices ?? {});
     setSessionDiscounts(w.sessionDiscounts ?? []);
+    setPriceMode(w.priceMode ?? "set");
     setLocation(w.location);
     setLocationNote(w.locationNote);
     setHostName(w.hostName);
@@ -266,18 +289,28 @@ export default function EditFormPage() {
    */
   const normalized = (w: Working): Working => {
     const all = sessionsOf(w);
-    // Discounts only mean something on a paid event with several sessions;
-    // they're tidied the same way the server reads them.
+    // Set prices and percentage rules only mean something on a paid event
+    // with several sessions. Only the chosen kind is kept, tidied the same
+    // way the server reads it, so nothing hidden can change a price.
+    const paidSeries = all.length > 1 && Number(w.price) > 0;
+    const bundlePrices: Record<string, string> = {};
+    if (paidSeries && w.priceMode === "set") {
+      for (const b of cleanBundles(bundlesFrom(w.bundlePrices))) {
+        if (b.sessions <= all.length) bundlePrices[String(b.sessions)] = String(b.price);
+      }
+    }
     const sessionDiscounts =
-      all.length > 1 && Number(w.price) > 0
-        ? cleanDiscounts(
-            w.sessionDiscounts.map((d) => ({ minSessions: Number(d.minSessions), percent: Number(d.percent) }))
-          ).map((d) => ({ minSessions: String(d.minSessions), percent: String(d.percent) }))
+      paidSeries && w.priceMode === "percent"
+        ? cleanDiscounts(discountsFrom(w.sessionDiscounts)).map((d) => ({
+            minSessions: String(d.minSessions),
+            percent: String(d.percent),
+          }))
         : [];
-    if (all.length === 0) return { ...w, moreSessions: [], sessionDiscounts };
+    if (all.length === 0) return { ...w, moreSessions: [], bundlePrices, sessionDiscounts };
     const [first, ...rest] = all;
     return {
       ...w,
+      bundlePrices,
       sessionDiscounts,
       eventDate: first.date,
       eventStart: first.start ?? "",
@@ -301,6 +334,9 @@ export default function EditFormPage() {
 
   const removeSession = (index: number) =>
     setMoreSessions((prev) => prev.filter((_, i) => i !== index));
+
+  const setBundlePrice = (count: number, value: string) =>
+    setBundlePrices((prev) => ({ ...prev, [String(count)]: value }));
 
   const addDiscount = () =>
     setSessionDiscounts((prev) => {
@@ -338,10 +374,15 @@ export default function EditFormPage() {
           eventEnd: data.eventEnd ?? "",
           firstSessionId: sessions[0]?.id ?? "main",
           moreSessions: sessions.slice(1),
+          bundlePrices: Object.fromEntries(
+            cleanBundles(data.bundlePrices).map((b) => [String(b.sessions), String(b.price)])
+          ),
           sessionDiscounts: cleanDiscounts(data.sessionDiscounts).map((d) => ({
             minSessions: String(d.minSessions),
             percent: String(d.percent),
           })),
+          // A form saved with percentage rules opens on them; otherwise set prices.
+          priceMode: cleanDiscounts(data.sessionDiscounts).length > 0 ? "percent" : "set",
           location: data.location ?? "",
           locationNote: data.locationNote ?? "",
           hostName: data.hostName ?? "",
@@ -570,9 +611,9 @@ export default function EditFormPage() {
         eventEnd: w.eventEnd.trim(),
         // Only an event on two or more dates keeps a sessions list.
         sessions: sessions.length > 1 ? sessions : deleteField(),
-        sessionDiscounts: w.sessionDiscounts.length
-          ? w.sessionDiscounts.map((d) => ({ minSessions: Number(d.minSessions), percent: Number(d.percent) }))
-          : deleteField(),
+        // Only the chosen way of pricing several sessions is kept.
+        bundlePrices: Object.keys(w.bundlePrices).length ? bundlesFrom(w.bundlePrices) : deleteField(),
+        sessionDiscounts: w.sessionDiscounts.length ? discountsFrom(w.sessionDiscounts) : deleteField(),
         location: location.trim(),
         locationNote: locationNote.trim(),
         hostName: hostName.trim(),
@@ -1045,84 +1086,156 @@ export default function EditFormPage() {
             <p className="text-xs text-slate-300 mt-2 leading-relaxed">
               {Number(price) > 0
                 ? isSeriesNow
-                  ? `People pay ₹${Number(price).toLocaleString("en-IN")} for each session they pick — ₹${(Number(price) * 2).toLocaleString("en-IN")} for two — through Razorpay, before their place is confirmed.`
+                  ? `The price for one session. People pay through Razorpay before their place is confirmed — set a price for booking more sessions below, or leave it at ₹${Number(price).toLocaleString("en-IN")} each.`
                   : `People pay ₹${Number(price).toLocaleString("en-IN")} through Razorpay before their place is confirmed. Money settles to the Vetaas account.`
                 : "Leave at 0 for a free event — people just fill the form."}
             </p>
 
-            {/* Money off for booking several sessions of a paid series */}
+            {/* A set price for booking 2, 3… sessions of a paid series */}
             {isSeriesNow && Number(price) > 0 && (
               <div className="mt-5">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-2">
-                  Multi-session discounts
+                  Price for more sessions
                 </p>
-                {sessionDiscounts.map((d, i) => {
-                  const min = Number(d.minSessions);
-                  const ok = cleanDiscounts([{ minSessions: min, percent: Number(d.percent) }]).length > 0;
-                  const example = ok
-                    ? sessionPrice(
-                        Number(price),
-                        min,
-                        sessionDiscounts.map((x) => ({ minSessions: Number(x.minSessions), percent: Number(x.percent) }))
-                      )
-                    : null;
-                  return (
-                    <div key={i} className="mb-2.5">
-                      <div className="flex flex-wrap items-center gap-2 text-sm text-gray-600">
-                        <span>Book</span>
-                        <input
-                          type="number"
-                          min={2}
-                          step={1}
-                          value={d.minSessions}
-                          onChange={(e) => updateDiscount(i, { minSessions: e.target.value })}
-                          aria-label="Number of sessions"
-                          className="glass-input w-16 rounded-lg px-2 py-1.5 text-sm text-gray-700 text-center"
-                        />
-                        <span>or more sessions:</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={90}
-                          step={1}
-                          value={d.percent}
-                          onChange={(e) => updateDiscount(i, { percent: e.target.value })}
-                          aria-label="Percent off"
-                          className="glass-input w-16 rounded-lg px-2 py-1.5 text-sm text-gray-700 text-center"
-                        />
-                        <span>% off</span>
-                        <button
-                          type="button"
-                          onClick={() => removeDiscount(i)}
-                          aria-label="Remove this discount"
-                          className="w-8 h-8 rounded-full flex items-center justify-center text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors cursor-pointer"
-                        >
-                          <X size={15} />
-                        </button>
-                      </div>
-                      <p className={`text-xs mt-1 ${ok ? "text-slate-400" : "text-amber-600"}`}>
-                        {ok && example
-                          ? `${min} sessions: ₹${example.subtotal.toLocaleString("en-IN")} → ₹${example.total.toLocaleString("en-IN")}` +
-                            (min > sessionCount ? ` — this event only has ${sessionCount}, so no one can reach it yet.` : "")
-                          : "Use 2 or more sessions and 1–90% off — otherwise this rule is ignored."}
+                {/* One way or the other — only the chosen one is saved. */}
+                <div className="inline-flex bg-slate-100 rounded-lg p-0.5 mb-3">
+                  {(
+                    [
+                      { key: "set", label: "Set prices" },
+                      { key: "percent", label: "% off" },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.key}
+                      type="button"
+                      onClick={() => setPriceMode(m.key)}
+                      aria-pressed={priceMode === m.key}
+                      className={`px-3 py-1.5 rounded-md text-[13px] font-medium transition-colors cursor-pointer ${
+                        priceMode === m.key ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                {priceMode === "percent" ? (
+                  <>
+                    <p className="text-xs text-slate-400 mb-3 leading-relaxed">
+                      Optional. A percentage off the whole booking for choosing several sessions.
+                    </p>
+                    {sessionDiscounts.map((d, i) => {
+                      const min = Number(d.minSessions);
+                      const ok = cleanDiscounts([{ minSessions: min, percent: Number(d.percent) }]).length > 0;
+                      const example = ok
+                        ? sessionPrice(Number(price), min, null, discountsFrom(sessionDiscounts))
+                        : null;
+                      return (
+                        <div key={i} className="mb-2.5">
+                          <div className="flex flex-wrap items-center gap-2 text-sm text-gray-600">
+                            <span>Book</span>
+                            <input
+                              type="number"
+                              min={2}
+                              step={1}
+                              value={d.minSessions}
+                              onChange={(e) => updateDiscount(i, { minSessions: e.target.value })}
+                              aria-label="Number of sessions"
+                              className="glass-input w-16 rounded-lg px-2 py-1.5 text-sm text-gray-700 text-center"
+                            />
+                            <span>or more sessions:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={90}
+                              step={1}
+                              value={d.percent}
+                              onChange={(e) => updateDiscount(i, { percent: e.target.value })}
+                              aria-label="Percent off"
+                              className="glass-input w-16 rounded-lg px-2 py-1.5 text-sm text-gray-700 text-center"
+                            />
+                            <span>% off</span>
+                            <button
+                              type="button"
+                              onClick={() => removeDiscount(i)}
+                              aria-label="Remove this discount"
+                              className="w-8 h-8 rounded-full flex items-center justify-center text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors cursor-pointer"
+                            >
+                              <X size={15} />
+                            </button>
+                          </div>
+                          <p className={`text-xs mt-1 ${ok ? "text-slate-400" : "text-amber-600"}`}>
+                            {ok && example
+                              ? `${min} sessions: ₹${example.regular.toLocaleString("en-IN")} → ₹${example.total.toLocaleString("en-IN")}` +
+                                (min > sessionCount ? ` — this event only has ${sessionCount}, so no one can reach it yet.` : "")
+                              : "Use 2 or more sessions and 1–90% off — otherwise this rule is ignored."}
+                          </p>
+                        </div>
+                      );
+                    })}
+                    {sessionDiscounts.length < 3 && (
+                      <button
+                        type="button"
+                        onClick={addDiscount}
+                        className="inline-flex items-center gap-1.5 text-xs font-bold text-[#7C3AED] hover:underline cursor-pointer"
+                      >
+                        <Plus size={14} />
+                        {sessionDiscounts.length ? "Add another discount" : "Add a discount for booking more sessions"}
+                      </button>
+                    )}
+                    {sessionDiscounts.length > 0 && (
+                      <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+                        The biggest discount a booking qualifies for comes off the whole booking.
                       </p>
-                    </div>
-                  );
-                })}
-                {sessionDiscounts.length < 3 && (
-                  <button
-                    type="button"
-                    onClick={addDiscount}
-                    className="inline-flex items-center gap-1.5 text-xs font-bold text-[#7C3AED] hover:underline cursor-pointer"
-                  >
-                    <Plus size={14} />
-                    {sessionDiscounts.length ? "Add another discount" : "Add a discount for booking more sessions"}
-                  </button>
-                )}
-                {sessionDiscounts.length > 0 && (
-                  <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-                    The biggest discount a booking qualifies for comes off the whole booking.
-                  </p>
+                    )}
+                  </>
+                ) : (
+                <>
+                <p className="text-xs text-slate-400 mb-3 leading-relaxed">
+                  Optional. Leave a row blank to charge ₹{Number(price).toLocaleString("en-IN")} for
+                  each session.
+                </p>
+                <div className="space-y-2">
+                  <div className="flex items-center gap-3 text-sm text-gray-600">
+                    <span className="w-24 shrink-0">1 session</span>
+                    <span className="font-semibold text-gray-700">₹{Number(price).toLocaleString("en-IN")}</span>
+                  </div>
+                  {Array.from({ length: sessionCount - 1 }, (_, i) => i + 2).map((count) => {
+                    const typed = bundlePrices[String(count)] ?? "";
+                    const regular = Number(price) * count;
+                    const invalid =
+                      typed.trim() !== "" &&
+                      cleanBundles([{ sessions: count, price: Number(typed) }]).length === 0;
+                    return (
+                      <div key={count}>
+                        <div className="flex items-center gap-3 text-sm text-gray-600">
+                          <span className="w-24 shrink-0">{count} sessions</span>
+                          <span className="text-gray-400">₹</span>
+                          <input
+                            type="number"
+                            min={1}
+                            step={1}
+                            value={typed}
+                            onChange={(e) => setBundlePrice(count, e.target.value)}
+                            placeholder={String(regular)}
+                            aria-label={`Price for ${count} sessions`}
+                            className="glass-input w-28 rounded-lg px-3 py-1.5 text-sm text-gray-700 placeholder:text-gray-300"
+                          />
+                          {typed.trim() === "" && (
+                            <span className="text-xs text-slate-300">{count} × ₹{Number(price).toLocaleString("en-IN")}</span>
+                          )}
+                        </div>
+                        {invalid && (
+                          <p className="text-xs text-amber-600 mt-1 ml-[6.75rem]">
+                            Enter a whole amount in rupees — otherwise {count} sessions cost ₹
+                            {regular.toLocaleString("en-IN")}.
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                </>
                 )}
               </div>
             )}

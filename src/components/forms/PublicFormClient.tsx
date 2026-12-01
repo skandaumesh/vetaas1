@@ -11,6 +11,7 @@ import {
   FILE_UPLOAD_ACCEPT,
   FILE_UPLOAD_MAX_BYTES,
   GRID_FIELD_TYPES,
+  cleanBundles,
   cleanDiscounts,
   emptyAnswer,
   fileNameFromPath,
@@ -172,13 +173,24 @@ export default function PublicFormClient({ formId }: { formId: string }) {
   const today = istToday();
   const openSessions = sessions.filter((s) => s.date >= today);
   const chosenSessions = sessions.filter((s) => chosen.includes(s.id));
-  // Booking several sessions can earn money off — the server charges the same.
-  const discounts = series && price > 0 ? cleanDiscounts(form?.sessionDiscounts) : [];
+  // Booking several sessions may have a set price (2 for ₹350) or a
+  // percentage off (10% for 2+) — the server charges exactly what this works out.
+  const bundles =
+    series && price > 0
+      ? cleanBundles(form?.bundlePrices).filter((b) => b.sessions <= sessions.length)
+      : [];
+  const discounts =
+    series && price > 0
+      ? cleanDiscounts(form?.sessionDiscounts).filter((d) => d.minSessions <= sessions.length)
+      : [];
   const pricing = series
-    ? sessionPrice(price, chosenSessions.length, discounts)
-    : { subtotal: price, percent: 0, total: price };
+    ? sessionPrice(price, chosenSessions.length, bundles, discounts)
+    : { regular: price, total: price, bundled: false, percent: 0 };
   const total = pricing.total;
-  // The next discount within reach, to say how many more sessions earn it.
+  // The next better deal within reach, to mention while they're choosing.
+  const nextBundle = bundles.find(
+    (b) => b.sessions > chosenSessions.length && b.sessions <= openSessions.length && b.price < price * b.sessions
+  );
   const nextDiscount = discounts.find(
     (d) => d.minSessions > chosenSessions.length && d.minSessions <= openSessions.length && d.percent > pricing.percent
   );
@@ -669,20 +681,33 @@ export default function PublicFormClient({ formId }: { formId: string }) {
               )}
               {price > 0 && chosenSessions.length > 0 && (
                 <p className="text-sm text-gray-600 mt-3">
-                  {chosenSessions.length} session{chosenSessions.length === 1 ? "" : "s"} ×{" "}
-                  {fmtPrice(price)}
-                  {pricing.percent > 0 ? (
+                  {pricing.bundled && pricing.total < pricing.regular ? (
                     <>
-                      {" "}= <span className="line-through text-gray-400">{fmtPrice(pricing.subtotal)}</span>{" "}
+                      {chosenSessions.length} sessions:{" "}
+                      <span className="line-through text-gray-400">{fmtPrice(pricing.regular)}</span>{" "}
+                    </>
+                  ) : pricing.percent > 0 ? (
+                    <>
+                      {chosenSessions.length} sessions × {fmtPrice(price)} ={" "}
+                      <span className="line-through text-gray-400">{fmtPrice(pricing.regular)}</span>{" "}
                       <span className="font-bold text-emerald-700">−{pricing.percent}%</span> ={" "}
                     </>
                   ) : (
-                    " = "
+                    <>
+                      {chosenSessions.length} session{chosenSessions.length === 1 ? "" : "s"}
+                      {chosenSessions.length > 1 && !pricing.bundled ? ` × ${fmtPrice(price)}` : ""} ={" "}
+                    </>
                   )}
                   <span className="font-bold text-[#111827]">{fmtPrice(total)}</span>
                 </p>
               )}
-              {nextDiscount && (
+              {nextBundle && (
+                <p className="text-xs font-semibold text-emerald-700 mt-1.5">
+                  Book {nextBundle.sessions} sessions for {fmtPrice(nextBundle.price)}
+                  {" "}(instead of {fmtPrice(price * nextBundle.sessions)}).
+                </p>
+              )}
+              {!nextBundle && nextDiscount && (
                 <p className="text-xs font-semibold text-emerald-700 mt-1.5">
                   Add {nextDiscount.minSessions - chosenSessions.length} more session
                   {nextDiscount.minSessions - chosenSessions.length === 1 ? "" : "s"} to get {nextDiscount.percent}% off.
@@ -835,12 +860,19 @@ export default function PublicFormClient({ formId }: { formId: string }) {
                 </span>
               </div>
             )}
+            {bundles.length > 0 && (
+              <div className="-mt-1 mb-4 space-y-1">
+                {bundles.map((b) => (
+                  <div key={b.sessions} className="flex items-baseline justify-between gap-4 text-sm">
+                    <span className="text-gray-500">{b.sessions} sessions</span>
+                    <span className="font-bold text-[#111827] tabular-nums">{fmtPrice(b.price)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
             {discounts.length > 0 && (
               <p className="text-sm font-semibold text-emerald-700 -mt-1 mb-4">
-                Save{" "}
-                {discounts
-                  .map((d) => `${d.percent}% on ${d.minSessions}+ sessions`)
-                  .join(" · ")}
+                Save {discounts.map((d) => `${d.percent}% on ${d.minSessions}+ sessions`).join(" · ")}
               </p>
             )}
             {series && openSessions.length === 0 ? (

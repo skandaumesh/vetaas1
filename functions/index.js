@@ -1528,10 +1528,12 @@ exports.createEventRegistration = onCall(
         );
       }
     }
-    // Booking several sessions can earn the form's multi-session discount.
+    // Booking several sessions may have a set price on the form (e.g. 2 for
+    // ₹350) or a percentage off (e.g. 10% for 2+); otherwise it's the
+    // per-session price times the count.
     const pricing = chosen.length
-      ? sessionPrice(price, chosen.length, form.sessionDiscounts)
-      : { subtotal: price, percent: 0, total: price };
+      ? sessionPrice(price, chosen.length, form.bundlePrices, form.sessionDiscounts)
+      : { regular: price, total: price, bundled: false, percent: 0 };
     const total = pricing.total;
     if (total < 1 || total > 500000) {
       throw new HttpsError("failed-precondition", "Ticket price is out of range.");
@@ -1608,7 +1610,8 @@ exports.createEventRegistration = onCall(
       answers,
       amount: total,
       ...(chosen.length ? { sessions: chosen } : {}),
-      ...(pricing.percent ? { discountPercent: pricing.percent, fullPrice: pricing.subtotal } : {}),
+      ...(pricing.total !== pricing.regular ? { regularPrice: pricing.regular } : {}),
+      ...(pricing.percent ? { discountPercent: pricing.percent } : {}),
       paymentStatus: "pending",
       razorpayOrderId: rzpOrder.id,
       ...(ticketToken ? { ticketToken } : {}),
