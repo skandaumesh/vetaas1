@@ -6,7 +6,7 @@ import Link from "next/link";
 import QRCode from "qrcode";
 import { doc, getDoc, onSnapshot } from "firebase/firestore";
 import { db } from "@/lib/firebase";
-import type { FormDoc } from "@/lib/forms";
+import { formSessions, sessionDay, sessionTime, type FormDoc } from "@/lib/forms";
 import {
   TICKET_TOKEN_RE,
   eventWhen,
@@ -98,14 +98,21 @@ export default function TicketClient({ token }: { token: string }) {
 
   const when = eventWhen(form);
   const maps = mapLink(form);
-  const calendar = googleCalendarLink(form, ticketUrl(token));
   const pending = ticket.status !== "confirmed";
-  const checkedIn = ticket.checkedInAt
-    ? new Date(ticket.checkedInAt.seconds * 1000).toLocaleTimeString("en-IN", {
-        hour: "numeric",
-        minute: "2-digit",
-      })
-    : null;
+  const clock = (at?: { seconds: number } | null) =>
+    at
+      ? new Date(at.seconds * 1000).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })
+      : null;
+  const checkedIn = clock(ticket.checkedInAt);
+
+  // A multi-session event: the sessions this ticket covers, with dates and
+  // times from the event itself, each checked in on its own day.
+  const allSessions = formSessions(form);
+  const series = allSessions.length > 1;
+  const bookedIds = new Set((ticket.sessions ?? []).map((s) => s.id));
+  const booked = series ? allSessions.filter((s) => bookedIds.has(s.id)) : [];
+  // One calendar link can only hold one date; the email's invite has them all.
+  const calendar = series ? "" : googleCalendarLink(form, ticketUrl(token));
 
   return shell(
     <div className="glass-solid rounded-3xl overflow-hidden shadow-sm">
@@ -125,7 +132,7 @@ export default function TicketClient({ token }: { token: string }) {
       </div>
 
       <div className="px-6">
-        {checkedIn ? (
+        {checkedIn && !series ? (
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-teal-50 text-teal-700 text-xs font-bold">
             <CheckCircle2 size={14} /> Checked in at {checkedIn}
           </span>
@@ -170,7 +177,31 @@ export default function TicketClient({ token }: { token: string }) {
       </div>
 
       <div className="px-6 py-5 mt-3 border-t border-gray-100 space-y-4">
-        {when && (
+        {series ? (
+          <div>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-2">
+              Your {booked.length} session{booked.length === 1 ? "" : "s"}
+            </p>
+            <ul className="space-y-2">
+              {booked.map((s) => {
+                const at = clock(ticket.checkIns?.[s.id]);
+                return (
+                  <li key={s.id} className="flex items-center justify-between gap-3 rounded-xl border border-gray-100 bg-white px-4 py-2.5">
+                    <span className="min-w-0">
+                      <span className="block text-sm font-bold text-[#111827]">{sessionDay(s.date, true)}</span>
+                      {sessionTime(s) && <span className="block text-xs text-gray-500">{sessionTime(s)}</span>}
+                    </span>
+                    {at && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-700 shrink-0">
+                        <CheckCircle2 size={13} /> In at {at}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ) : when && (
           <div className="flex items-center gap-3.5">
             <div className="w-12 shrink-0 rounded-xl border border-gray-200 overflow-hidden text-center bg-white">
               <div className="bg-gray-50 text-[9px] font-bold uppercase tracking-wider text-gray-400 py-0.5">

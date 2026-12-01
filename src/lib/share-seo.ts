@@ -21,6 +21,8 @@ type RestValue = {
   doubleValue?: number;
   booleanValue?: boolean;
   timestampValue?: string;
+  arrayValue?: { values?: RestValue[] };
+  mapValue?: { fields?: Record<string, RestValue> };
 };
 
 type RestDoc = { name: string; fields?: Record<string, RestValue> };
@@ -45,6 +47,8 @@ export interface SharedForm {
   hostName?: string;
   price?: number;
   status?: string;
+  /** An event that runs several times: every session's date, earliest first. */
+  sessionDates?: string[];
 }
 
 export interface SharedEvent {
@@ -95,7 +99,26 @@ export async function fetchForm(formId: string): Promise<SharedForm | null> {
     hostName: str(f.hostName),
     price: num(f.price),
     status: str(f.status),
+    sessionDates: (f.sessions?.arrayValue?.values ?? [])
+      .map((v) => str(v.mapValue?.fields?.date))
+      .filter((d): d is string => !!d && /^\d{4}-\d{2}-\d{2}$/.test(d))
+      .sort(),
   };
+}
+
+/** "6 Dec – 20 Dec 2026" for an event that runs over several dates. */
+export function dayRange(first: string, last: string): string {
+  const fmt = (iso: string, year: boolean) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+    if (!m) return "";
+    return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).toLocaleDateString("en-IN", {
+      timeZone: "UTC",
+      day: "numeric",
+      month: "short",
+      ...(year ? { year: "numeric" } : {}),
+    });
+  };
+  return `${fmt(first, false)} – ${fmt(last, true)}`;
 }
 
 export async function fetchEvent(eventId: string): Promise<SharedEvent | null> {
@@ -160,11 +183,15 @@ export function shareDescription(parts: {
   time?: string;
   location?: string;
   price?: number;
+  /** The price is for each session of an event that runs several times. */
+  perSession?: boolean;
 }): string {
   const facts = [
     [parts.day, parts.time].filter(Boolean).join(", "),
     parts.location,
-    parts.price && parts.price > 0 ? `₹${parts.price.toLocaleString("en-IN")}` : "",
+    parts.price && parts.price > 0
+      ? `₹${parts.price.toLocaleString("en-IN")}${parts.perSession ? " per session" : ""}`
+      : "",
   ]
     .filter(Boolean)
     .join(" · ");

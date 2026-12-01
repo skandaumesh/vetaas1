@@ -93,13 +93,17 @@ service cloud.firestore {
     // free response can't be forged to look paid).
     match /formResponses/{responseId} {
       allow create: if request.auth != null
-        && request.resource.data.keys().hasOnly(['formId', 'formTitle', 'answers', 'ticketToken', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['formId', 'formTitle', 'answers', 'ticketToken', 'sessions', 'createdAt'])
         && request.resource.data.formId is string
         && request.resource.data.formId.size() < 60
         && request.resource.data.formTitle is string
         && request.resource.data.formTitle.size() < 200
         && request.resource.data.answers is list
         && request.resource.data.answers.size() <= 50
+        // Multi-session events: which sessions were booked. Only the ids are
+        // used — dates and times are always read back from the form.
+        && (!('sessions' in request.resource.data)
+          || (request.resource.data.sessions is list && request.resource.data.sessions.size() <= 100))
         && !('paymentStatus' in request.resource.data)
         && !('amount' in request.resource.data)
         && !('razorpayOrderId' in request.resource.data)
@@ -130,12 +134,12 @@ service cloud.firestore {
     // Event tickets. The document id is a 256-bit random token, so a ticket
     // can only be opened with the exact link from the registrant's email — it
     // can't be listed or guessed. Only Cloud Functions create them; an admin
-    // may only change the check-in time.
+    // may only change the check-in time (per session, for multi-session events).
     match /tickets/{token} {
       allow get: if true;
       allow list: if isAdmin();
       allow update: if isAdmin()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['checkedInAt']);
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['checkedInAt', 'checkIns']);
       allow create, delete: if false;
     }
 

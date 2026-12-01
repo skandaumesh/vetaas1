@@ -12,6 +12,9 @@ const {
   SITE_URL,
   STRICT_EMAIL,
   escapeHtml,
+  formSessions,
+  bookedSessions,
+  sessionPrice,
   isEventForm,
   confirmationEnabled,
   registrantEmail,
@@ -1341,7 +1344,7 @@ const TICKET_TOKEN_RE = /^[a-f0-9]{64}$/;
 const newTicketToken = () => crypto.randomBytes(32).toString("hex");
 
 /** Creates or refreshes the ticket for a registration and returns its token. */
-async function ensureTicket(db, responseRef, response) {
+async function ensureTicket(db, responseRef, response, sessions) {
   let token = TICKET_TOKEN_RE.test(response.ticketToken || "") ? response.ticketToken : null;
   if (token) {
     const existing = await db.collection("tickets").doc(token).get();
@@ -1364,6 +1367,8 @@ async function ensureTicket(db, responseRef, response) {
         name: registrantName(response.answers),
         status: confirmed ? "confirmed" : "pending",
         amount: Number(response.amount) || 0,
+        // Multi-session events: the ticket page lists what was booked.
+        ...(sessions && sessions.length ? { sessions } : {}),
       },
       { merge: true }
     );
@@ -1389,7 +1394,10 @@ async function sendRegistrationConfirmation(db, responseId, { force = false } = 
     return { sent: false, reason: "unpaid" };
   }
 
-  const token = isEventForm(form) ? await ensureTicket(db, ref, response) : null;
+  // A multi-session event: the sessions booked, with dates and times taken
+  // from the form rather than from what the browser wrote.
+  const sessions = formSessions(form).length > 1 ? bookedSessions(form, response) : null;
+  const token = isEventForm(form) ? await ensureTicket(db, ref, response, sessions) : null;
   if (!force && !confirmationEnabled(form)) return { sent: false, reason: "disabled", ticketToken: token };
   if (!force && response.confirmationSentAt) return { sent: false, reason: "already-sent", ticketToken: token };
 
@@ -1436,6 +1444,7 @@ async function sendRegistrationConfirmation(db, responseId, { force = false } = 
       uid: responseId,
       ticketUrl,
       eventUrl: `${SITE_URL}/forms/${response.formId}`,
+      sessions,
     });
     if (ics) {
       inlineAttachments.push({
@@ -1451,6 +1460,7 @@ async function sendRegistrationConfirmation(db, responseId, { force = false } = 
     formId: response.formId,
     ticketUrl,
     amountPaid: response.paymentStatus === "paid" ? Number(response.amount) || 0 : 0,
+    sessions,
   });
 
   await db.collection("mail").add({
@@ -1496,7 +1506,34 @@ exports.createEventRegistration = onCall(
     if (price <= 0) {
       throw new HttpsError("failed-precondition", "This form is free — no payment needed.");
     }
-    if (price > 500000) {
+
+    // An event that runs on several dates is booked by session, at the
+    // form's price for each. Only the session ids come from the browser; each
+    // must be one of the form's own sessions and still to come.
+    const allSessions = formSessions(form);
+    let chosen = [];
+    if (allSessions.length > 1) {
+      const ids = Array.isArray(data.sessionIds)
+        ? [...new Set(data.sessionIds.map((v) => String(v)))].slice(0, 100)
+        : [];
+      const today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+      chosen = allSessions.filter((s) => ids.includes(s.id) && s.date >= today);
+      if (chosen.length === 0) {
+        throw new HttpsError("invalid-argument", "Please choose at least one session.");
+      }
+      if (chosen.length !== ids.length) {
+        throw new HttpsError(
+          "failed-precondition",
+          "One of the sessions you picked is no longer available. Please refresh the page and choose again."
+        );
+      }
+    }
+    // Booking several sessions can earn the form's multi-session discount.
+    const pricing = chosen.length
+      ? sessionPrice(price, chosen.length, form.sessionDiscounts)
+      : { subtotal: price, percent: 0, total: price };
+    const total = pricing.total;
+    if (total < 1 || total > 500000) {
       throw new HttpsError("failed-precondition", "Ticket price is out of range.");
     }
 
@@ -1555,17 +1592,23 @@ exports.createEventRegistration = onCall(
       key_secret: razorpayKeySecret.value(),
     });
     const rzpOrder = await razorpay.orders.create({
-      amount: price * 100, // paise
+      amount: total * 100, // paise
       currency: "INR",
       receipt: responseRef.id,
-      notes: { formId, formTitle: String(form.title || "").slice(0, 100) },
+      notes: {
+        formId,
+        formTitle: String(form.title || "").slice(0, 100),
+        ...(chosen.length ? { sessions: chosen.map((s) => s.date).join(", ").slice(0, 250) } : {}),
+      },
     });
 
     await responseRef.set({
       formId,
       formTitle: String(form.title || ""),
       answers,
-      amount: price,
+      amount: total,
+      ...(chosen.length ? { sessions: chosen } : {}),
+      ...(pricing.percent ? { discountPercent: pricing.percent, fullPrice: pricing.subtotal } : {}),
       paymentStatus: "pending",
       razorpayOrderId: rzpOrder.id,
       ...(ticketToken ? { ticketToken } : {}),
@@ -1580,7 +1623,8 @@ exports.createEventRegistration = onCall(
         formId,
         name: registrantName(answers),
         status: "pending",
-        amount: price,
+        amount: total,
+        ...(chosen.length ? { sessions: chosen } : {}),
       });
     }
 

@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import PublicFormClient from "@/components/forms/PublicFormClient";
 import {
+  dayRange,
   fetchForm,
   prettyDay,
   prettyTime,
@@ -28,15 +29,21 @@ export async function generateMetadata({
   }
 
   const closed = form.status === "closed";
+  // An event on several dates is summed up as its run of sessions.
+  const dates = form.sessionDates ?? [];
+  const series = dates.length > 1;
 
   return shareMetadata({
     title: closed ? `${form.title} (closed)` : form.title,
     description: shareDescription({
       description: form.description,
-      day: prettyDay(form.eventDate),
-      time: prettyTime(form.eventStart, form.eventEnd),
+      day: series
+        ? `${dates.length} sessions, ${dayRange(dates[0], dates[dates.length - 1])}`
+        : prettyDay(form.eventDate),
+      time: series ? "" : prettyTime(form.eventStart, form.eventEnd),
       location: [form.location, form.locationNote].filter(Boolean).join(", "),
       price: form.price,
+      perSession: series,
     }),
     path: `/forms/${formId}`,
     image: form.logoUrl,

@@ -11,11 +11,17 @@ import {
   FILE_UPLOAD_ACCEPT,
   FILE_UPLOAD_MAX_BYTES,
   GRID_FIELD_TYPES,
+  cleanDiscounts,
   emptyAnswer,
   fileNameFromPath,
   fileNameFromUrl,
+  formSessions,
+  sessionPrice,
   isAnswerEmpty,
   isStoragePath,
+  istToday,
+  sessionDay,
+  sessionTime,
   type AnswerValue,
   type FormDoc,
   type FormField,
@@ -58,7 +64,7 @@ const EXTENSION_TYPES: Record<string, string> = {
 };
 
 const createEventRegistration = httpsCallable<
-  { formId: string; answers: Record<string, AnswerValue> },
+  { formId: string; answers: Record<string, AnswerValue>; sessionIds?: string[] },
   {
     ticketToken: string | null;
     responseId: string;
@@ -99,6 +105,9 @@ export default function PublicFormClient({ formId }: { formId: string }) {
   const [registering, setRegistering] = useState(false);
   const [payError, setPayError] = useState<string | null>(null);
   const [ticketToken, setTicketToken] = useState<string | null>(null);
+  // Multi-session events: the sessions ticked, by id.
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [sessionError, setSessionError] = useState(false);
 
   useEffect(() => {
     try {
@@ -157,6 +166,35 @@ export default function PublicFormClient({ formId }: { formId: string }) {
 
   const price = Math.round(Number(form?.price) || 0);
 
+  // An event on several dates is booked by session, at the price for each.
+  const sessions = form ? formSessions(form) : [];
+  const series = sessions.length > 1;
+  const today = istToday();
+  const openSessions = sessions.filter((s) => s.date >= today);
+  const chosenSessions = sessions.filter((s) => chosen.includes(s.id));
+  // Booking several sessions can earn money off — the server charges the same.
+  const discounts = series && price > 0 ? cleanDiscounts(form?.sessionDiscounts) : [];
+  const pricing = series
+    ? sessionPrice(price, chosenSessions.length, discounts)
+    : { subtotal: price, percent: 0, total: price };
+  const total = pricing.total;
+  // The next discount within reach, to say how many more sessions earn it.
+  const nextDiscount = discounts.find(
+    (d) => d.minSessions > chosenSessions.length && d.minSessions <= openSessions.length && d.percent > pricing.percent
+  );
+
+  const toggleSession = (id: string, on: boolean) => {
+    setChosen((prev) => (on ? [...prev, id] : prev.filter((x) => x !== id)));
+    setSessionError(false);
+  };
+
+  // Every session still to come — past ones can't be booked.
+  const allChosen = openSessions.length > 0 && openSessions.every((s) => chosen.includes(s.id));
+  const toggleAllSessions = () => {
+    setChosen(allChosen ? [] : openSessions.map((s) => s.id));
+    setSessionError(false);
+  };
+
   const setValue = (fieldId: string, value: AnswerValue) => {
     setAnswers((prev) => ({ ...prev, [fieldId]: value }));
     setErrors((prev) => ({ ...prev, [fieldId]: false }));
@@ -178,7 +216,9 @@ export default function PublicFormClient({ formId }: { formId: string }) {
         nextErrors[field.id] = true;
       }
     });
-    if (Object.keys(nextErrors).length > 0) {
+    const noSession = series && chosenSessions.length === 0;
+    setSessionError(noSession);
+    if (Object.keys(nextErrors).length > 0 || noSession) {
       setErrors(nextErrors);
       return;
     }
@@ -210,6 +250,16 @@ export default function PublicFormClient({ formId }: { formId: string }) {
           value: answers[field.id] ?? emptyAnswer(field),
         })),
         ...(token ? { ticketToken: token } : {}),
+        ...(series
+          ? {
+              sessions: chosenSessions.map((s) => ({
+                id: s.id,
+                date: s.date,
+                start: s.start ?? "",
+                end: s.end ?? "",
+              })),
+            }
+          : {}),
         createdAt: serverTimestamp(),
       });
       markResponded();
@@ -247,6 +297,8 @@ export default function PublicFormClient({ formId }: { formId: string }) {
           acc[field.id] = answers[field.id] ?? emptyAnswer(field);
           return acc;
         }, {}),
+        // The server prices these itself, from the form.
+        ...(series ? { sessionIds: chosenSessions.map((s) => s.id) } : {}),
       });
 
       const rzp = openRazorpay({
@@ -559,6 +611,85 @@ export default function PublicFormClient({ formId }: { formId: string }) {
         </div>
 
         <div className="px-6 py-5 overflow-y-auto space-y-6">
+          {series && (
+            <fieldset>
+              <legend className="block text-sm font-bold text-[#111827] mb-1">
+                Which sessions? <span className="text-red-500">*</span>
+              </legend>
+              <div className="flex items-center justify-between gap-3 mb-3">
+                <p className="text-xs text-gray-400">
+                  {price > 0 ? `${fmtPrice(price)} per session. ` : ""}Pick one or more.
+                </p>
+                {openSessions.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={toggleAllSessions}
+                    className="shrink-0 text-xs font-bold text-[#7C3AED] hover:underline cursor-pointer"
+                  >
+                    {allChosen ? "Clear all" : "Select all"}
+                  </button>
+                )}
+              </div>
+              <div className="space-y-2">
+                {sessions.map((s) => {
+                  const past = s.date < today;
+                  const on = chosen.includes(s.id);
+                  return (
+                    <label
+                      key={s.id}
+                      className={`flex items-center gap-3 rounded-xl border px-4 py-3 transition-colors ${
+                        past
+                          ? "border-gray-100 opacity-50 cursor-not-allowed"
+                          : on
+                            ? "border-[#7C3AED] bg-violet-50/60 cursor-pointer"
+                            : "border-gray-200 hover:border-gray-300 cursor-pointer"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={on}
+                        disabled={past}
+                        onChange={(e) => toggleSession(s.id, e.target.checked)}
+                        className="w-4 h-4 accent-[#7C3AED] shrink-0"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm font-semibold text-[#111827]">{sessionDay(s.date, true)}</span>
+                        {(sessionTime(s) || past) && (
+                          <span className="block text-xs text-gray-500">
+                            {past ? "Already taken place" : sessionTime(s)}
+                          </span>
+                        )}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+              {sessionError && (
+                <p className="text-xs font-semibold text-red-500 mt-2">Choose at least one session.</p>
+              )}
+              {price > 0 && chosenSessions.length > 0 && (
+                <p className="text-sm text-gray-600 mt-3">
+                  {chosenSessions.length} session{chosenSessions.length === 1 ? "" : "s"} ×{" "}
+                  {fmtPrice(price)}
+                  {pricing.percent > 0 ? (
+                    <>
+                      {" "}= <span className="line-through text-gray-400">{fmtPrice(pricing.subtotal)}</span>{" "}
+                      <span className="font-bold text-emerald-700">−{pricing.percent}%</span> ={" "}
+                    </>
+                  ) : (
+                    " = "
+                  )}
+                  <span className="font-bold text-[#111827]">{fmtPrice(total)}</span>
+                </p>
+              )}
+              {nextDiscount && (
+                <p className="text-xs font-semibold text-emerald-700 mt-1.5">
+                  Add {nextDiscount.minSessions - chosenSessions.length} more session
+                  {nextDiscount.minSessions - chosenSessions.length === 1 ? "" : "s"} to get {nextDiscount.percent}% off.
+                </p>
+              )}
+            </fieldset>
+          )}
           {form.fields.map((field) => (
             <FieldInput
               key={field.id}
@@ -580,7 +711,11 @@ export default function PublicFormClient({ formId }: { formId: string }) {
             className="inline-flex items-center justify-center gap-2 flex-grow px-8 py-3 bg-[#7C3AED] text-white font-bold rounded-lg hover:bg-[#6D28D9] transition-colors disabled:opacity-60 cursor-pointer"
           >
             {submitting && <Loader2 size={16} className="animate-spin" />}
-            {price > 0 ? `Pay ${fmtPrice(price)} & register` : "Submit"}
+            {price > 0
+              ? series && chosenSessions.length === 0
+                ? "Choose your sessions"
+                : `Pay ${fmtPrice(total)} & register`
+              : "Submit"}
           </button>
           {submitError && (
             <span className="text-sm font-semibold text-red-500">Try again.</span>
@@ -613,7 +748,33 @@ export default function PublicFormClient({ formId }: { formId: string }) {
 
         {(when || form.location) && (
           <div className="space-y-3 mb-7">
-            {when && (
+            {series ? (
+              <div className="flex items-start gap-3.5">
+                <div className="w-12 shrink-0 rounded-xl glass-card overflow-hidden text-center">
+                  <div className="bg-white/50 text-[9px] font-bold uppercase tracking-wider text-gray-400 py-0.5">
+                    {when?.month}
+                  </div>
+                  <div className="text-lg font-bold text-[#111827] leading-7">{when?.day}</div>
+                </div>
+                <div className="min-w-0">
+                  <p className="font-bold text-[#111827] leading-snug">
+                    {sessions.length} sessions · {sessionDay(sessions[0].date)} –{" "}
+                    {sessionDay(sessions[sessions.length - 1].date, true)}
+                  </p>
+                  <ul className="mt-1 space-y-0.5">
+                    {sessions.map((s) => (
+                      <li
+                        key={s.id}
+                        className={`text-sm font-medium ${s.date < today ? "text-gray-300 line-through" : "text-gray-500"}`}
+                      >
+                        {sessionDay(s.date)}
+                        {sessionTime(s) ? ` · ${sessionTime(s)}` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            ) : when && (
               <div className="flex items-center gap-3.5">
                 <div className="w-12 shrink-0 rounded-xl glass-card overflow-hidden text-center">
                   <div className="bg-white/50 text-[9px] font-bold uppercase tracking-wider text-gray-400 py-0.5">
@@ -666,23 +827,45 @@ export default function PublicFormClient({ formId }: { formId: string }) {
           <div className="p-6">
             {price > 0 && (
               <div className="flex items-baseline justify-between gap-4 pb-4 mb-4 border-b border-gray-100">
-                <span className="text-sm font-medium text-gray-500">Ticket</span>
+                <span className="text-sm font-medium text-gray-500">
+                  {series ? "Per session" : "Ticket"}
+                </span>
                 <span className="text-xl font-bold text-[#111827] tabular-nums">
                   {fmtPrice(price)}
                 </span>
               </div>
             )}
-            <p className="text-gray-500 font-medium mb-5">
-              {price > 0
-                ? "Welcome! Register and pay below to confirm your place."
-                : "Welcome! To join, please register below."}
-            </p>
-            <button
-              onClick={() => setRegistering(true)}
-              className="w-full px-8 py-3.5 bg-[#7C3AED] text-white font-bold rounded-lg hover:bg-[#6D28D9] transition-colors cursor-pointer"
-            >
-              {form.ctaLabel?.trim() || "Register"}
-            </button>
+            {discounts.length > 0 && (
+              <p className="text-sm font-semibold text-emerald-700 -mt-1 mb-4">
+                Save{" "}
+                {discounts
+                  .map((d) => `${d.percent}% on ${d.minSessions}+ sessions`)
+                  .join(" · ")}
+              </p>
+            )}
+            {series && openSessions.length === 0 ? (
+              <p className="text-gray-500 font-medium">
+                All the sessions have taken place — registration is closed.
+              </p>
+            ) : (
+              <>
+                <p className="text-gray-500 font-medium mb-5">
+                  {series
+                    ? price > 0
+                      ? "Choose the sessions you'd like to join, then pay for those to confirm your place."
+                      : "Choose the sessions you'd like to join, then register below."
+                    : price > 0
+                      ? "Welcome! Register and pay below to confirm your place."
+                      : "Welcome! To join, please register below."}
+                </p>
+                <button
+                  onClick={() => setRegistering(true)}
+                  className="w-full px-8 py-3.5 bg-[#7C3AED] text-white font-bold rounded-lg hover:bg-[#6D28D9] transition-colors cursor-pointer"
+                >
+                  {form.ctaLabel?.trim() || "Register"}
+                </button>
+              </>
+            )}
           </div>
         </div>
 

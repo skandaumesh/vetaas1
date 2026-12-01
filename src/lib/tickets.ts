@@ -2,7 +2,7 @@
 // admin check-in scanner. The Cloud Functions have a plain-JS copy of the
 // registrant helpers in functions/registrationEmail.js — keep them in sync.
 
-import type { FormAnswer, FormDoc } from "@/lib/forms";
+import type { FormAnswer, FormDoc, FormSession } from "@/lib/forms";
 
 export const SITE_URL = "https://www.vetaas.in";
 
@@ -18,6 +18,10 @@ export interface TicketDoc {
   status: "confirmed" | "pending";
   amount?: number;
   checkedInAt?: { seconds: number } | null;
+  /** Multi-session events: the sessions this ticket covers. */
+  sessions?: FormSession[];
+  /** Multi-session events: when they were checked in, per session id. */
+  checkIns?: Record<string, { seconds: number } | null>;
 }
 
 export const TICKET_TOKEN_RE = /^[a-f0-9]{64}$/;

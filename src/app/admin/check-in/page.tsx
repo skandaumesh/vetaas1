@@ -17,7 +17,14 @@ import {
 import { db } from "@/lib/firebase";
 import { useAdminAuth } from "@/components/admin/AdminGate";
 import TicketScanner, { type ScanResult } from "@/components/admin/TicketScanner";
-import type { FormDoc, FormResponseDoc } from "@/lib/forms";
+import {
+  bookedSessionIds,
+  formSessions,
+  sessionDay,
+  sessionTime,
+  type FormDoc,
+  type FormResponseDoc,
+} from "@/lib/forms";
 import {
   eventWhen,
   isEventForm,
@@ -45,6 +52,15 @@ const guestName = (g: Guest) => registrantName(g.answers) || registrantEmail(g.a
 const guestEmail = (g: Guest) => registrantEmail(g.answers) || g.payerEmail || "";
 const isGoing = (g: Guest) => !g.paymentStatus || g.paymentStatus === "paid";
 
+/** The last date an event runs on, so a series stays "upcoming" until it ends. */
+const lastDay = (f: FormDoc) => {
+  const s = formSessions(f);
+  return s.length ? s[s.length - 1].date : f.eventDate || "9999";
+};
+/** The next date it runs on from today, for ordering what's coming up. */
+const nextDay = (f: FormDoc, now: string) =>
+  formSessions(f).find((s) => s.date >= now)?.date ?? lastDay(f);
+
 export default function CheckInPage() {
   const { user } = useAdminAuth();
   const [events, setEvents] = useState<EventRow[]>([]);
@@ -56,6 +72,8 @@ export default function CheckInPage() {
   const [scanning, setScanning] = useState(false);
   const [result, setResult] = useState<ScanResult | null>(null);
   const [toggling, setToggling] = useState<string | null>(null);
+  // Multi-session events: the session being checked in at the door.
+  const [sessionId, setSessionId] = useState("");
   const processing = useRef(false);
   const lastScan = useRef<{ value: string; at: number } | null>(null);
 
@@ -70,11 +88,11 @@ export default function CheckInPage() {
           .filter((f) => isEventForm(f));
         const now = today();
         const upcoming = rows
-          .filter((f) => (f.eventDate || "9999") >= now)
-          .sort((a, b) => (a.eventDate || "9999").localeCompare(b.eventDate || "9999"));
+          .filter((f) => lastDay(f) >= now)
+          .sort((a, b) => nextDay(a, now).localeCompare(nextDay(b, now)));
         const past = rows
-          .filter((f) => (f.eventDate || "9999") < now)
-          .sort((a, b) => (b.eventDate || "").localeCompare(a.eventDate || ""));
+          .filter((f) => lastDay(f) < now)
+          .sort((a, b) => lastDay(b).localeCompare(lastDay(a)));
         const ordered = [...upcoming, ...past];
         setEvents(ordered);
         let saved = "";
@@ -121,14 +139,43 @@ export default function CheckInPage() {
 
   const event = events.find((e) => e.id === eventId) ?? null;
   const when = event ? eventWhen(event) : null;
+  const eventSessions = useMemo(() => (event ? formSessions(event) : []), [event]);
+  const series = eventSessions.length > 1;
 
-  const going = guests.filter(isGoing);
-  const checkedIn = going.filter((g) => g.checkedInAt);
-  const unpaid = guests.filter((g) => !isGoing(g));
+  // A series opens on today's session, or else the next one, or else its last.
+  useEffect(() => {
+    if (eventSessions.length < 2) {
+      setSessionId("");
+      return;
+    }
+    const now = today();
+    const pick =
+      eventSessions.find((s) => s.date === now) ??
+      eventSessions.find((s) => s.date > now) ??
+      eventSessions[eventSessions.length - 1];
+    setSessionId(pick.id);
+  }, [eventSessions]);
+
+  // For a series, only the people booked for the chosen session, and whether
+  // they're in for that session.
+  const forSession = useCallback(
+    (g: Guest) => !series || (!!event && bookedSessionIds(g, event).includes(sessionId)),
+    [series, event, sessionId]
+  );
+  const inAt = useCallback(
+    (g: Guest) => (series ? g.checkIns?.[sessionId] ?? null : g.checkedInAt ?? null),
+    [series, sessionId]
+  );
+
+  const sessionGuests = guests.filter(forSession);
+  const going = sessionGuests.filter(isGoing);
+  const checkedIn = going.filter((g) => inAt(g));
+  const unpaid = sessionGuests.filter((g) => !isGoing(g));
 
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
     return guests
+      .filter(forSession)
       .filter((g) => {
         if (!q) return true;
         const haystack = [guestName(g), guestEmail(g), g.payerPhone ?? "", ...(g.answers ?? []).map((a) => String(a.value ?? ""))]
@@ -137,20 +184,22 @@ export default function CheckInPage() {
         return haystack.includes(q);
       })
       .sort((a, b) => {
-        const rank = (g: Guest) => (!isGoing(g) ? 2 : g.checkedInAt ? 1 : 0);
+        const rank = (g: Guest) => (!isGoing(g) ? 2 : inAt(g) ? 1 : 0);
         return rank(a) - rank(b) || guestName(a).localeCompare(guestName(b));
       });
-  }, [guests, search]);
+  }, [guests, search, forSession, inAt]);
 
   const toggleCheckIn = async (g: Guest) => {
     setToggling(g.id);
-    const value = g.checkedInAt ? null : serverTimestamp();
+    // A series records check-in per session; a one-date event has one time.
+    const field = series ? `checkIns.${sessionId}` : "checkedInAt";
+    const value = inAt(g) ? null : serverTimestamp();
     try {
-      await updateDoc(doc(db, "formResponses", g.id), { checkedInAt: value });
+      await updateDoc(doc(db, "formResponses", g.id), { [field]: value });
       if (g.ticketToken) {
         // Older registrations may have no ticket document; the guest list is
         // the record that matters, so a missing ticket isn't an error.
-        await updateDoc(doc(db, "tickets", g.ticketToken), { checkedInAt: value }).catch(() => {});
+        await updateDoc(doc(db, "tickets", g.ticketToken), { [field]: value }).catch(() => {});
       }
     } catch (err) {
       console.error("Check-in failed:", err);
@@ -197,19 +246,39 @@ export default function CheckInPage() {
         }
 
         const responseRef = doc(db, "formResponses", ticket.responseId);
+        const ev = events.find((e) => e.id === eventId);
+        const evSessions = ev ? formSessions(ev) : [];
+        const isSeries = evSessions.length > 1;
+        // A series is checked in one session at a time.
+        const field = isSeries ? `checkIns.${sessionId}` : "checkedInAt";
         const outcome = await runTransaction(db, async (tx) => {
           const snap = await tx.get(responseRef);
           if (!snap.exists()) return { kind: "deleted" as const, name: ticket.name || "Guest" };
           const r = snap.data() as FormResponseDoc;
           const name = registrantName(r.answers) || ticket.name || r.payerEmail || "Guest";
           if (r.paymentStatus && r.paymentStatus !== "paid") return { kind: "unpaid" as const, name };
-          if (r.checkedInAt) return { kind: "already" as const, name, at: r.checkedInAt };
-          tx.update(responseRef, { checkedInAt: serverTimestamp() });
-          tx.update(doc(db, "tickets", token), { checkedInAt: serverTimestamp() });
+          if (isSeries && ev) {
+            const booked = bookedSessionIds(r, ev);
+            if (!booked.includes(sessionId)) {
+              const dates = evSessions.filter((s) => booked.includes(s.id)).map((s) => sessionDay(s.date));
+              return { kind: "other-session" as const, name, dates };
+            }
+          }
+          const at = isSeries ? r.checkIns?.[sessionId] : r.checkedInAt;
+          if (at) return { kind: "already" as const, name, at };
+          tx.update(responseRef, { [field]: serverTimestamp() });
+          tx.update(doc(db, "tickets", token), { [field]: serverTimestamp() });
           return { kind: "ok" as const, name };
         });
 
-        if (outcome.kind === "ok") {
+        if (outcome.kind === "other-session") {
+          setResult({
+            tone: "warn",
+            title: "Not booked for this session",
+            detail: `${outcome.name} · booked for ${outcome.dates.join(", ") || "another session"}`,
+          });
+          navigator.vibrate?.([60, 60, 60]);
+        } else if (outcome.kind === "ok") {
           setResult({ tone: "ok", title: `Checked in: ${outcome.name}`, detail: "Welcome in!" });
           navigator.vibrate?.(120);
         } else if (outcome.kind === "already") {
@@ -233,7 +302,7 @@ export default function CheckInPage() {
         processing.current = false;
       }
     },
-    [eventId, events]
+    [eventId, events, sessionId]
   );
 
   if (loadingEvents) {
@@ -275,17 +344,42 @@ export default function CheckInPage() {
               >
                 {events.map((e) => {
                   const w = eventWhen(e);
+                  const n = formSessions(e).length;
                   return (
                     <option key={e.id} value={e.id}>
                       {e.title || "Untitled event"}
-                      {w ? ` · ${w.full}` : ""}
+                      {n > 1 ? ` · ${n} sessions` : w ? ` · ${w.full}` : ""}
                     </option>
                   );
                 })}
               </select>
+              {series && (
+                <div className="mt-3">
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1.5" htmlFor="session">
+                    Session
+                  </label>
+                  <select
+                    id="session"
+                    value={sessionId}
+                    onChange={(e) => {
+                      setSessionId(e.target.value);
+                      lastScan.current = null;
+                    }}
+                    className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-sm font-semibold text-[#111827] focus:outline-none focus:border-[#7C3AED] cursor-pointer"
+                  >
+                    {eventSessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {sessionDay(s.date, true)}
+                        {sessionTime(s) ? ` · ${sessionTime(s)}` : ""}
+                        {s.date === today() ? " — today" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               {event && (
                 <p className="text-xs text-slate-400 mt-2">
-                  {[when?.full, when?.time, event.location].filter(Boolean).join(" · ")} ·{" "}
+                  {(series ? [event.location] : [when?.full, when?.time, event.location]).filter(Boolean).join(" · ")} ·{" "}
                   <Link href={`/admin/forms/${event.id}/responses`} className="font-semibold text-[#7C3AED]">
                     All responses
                   </Link>
@@ -346,7 +440,11 @@ export default function CheckInPage() {
             ) : visible.length === 0 ? (
               <div className="text-center py-16 text-slate-400">
                 <Users className="mx-auto mb-2 text-gray-300" size={32} />
-                {guests.length === 0 ? "No registrations yet." : "No one matches that search."}
+                {sessionGuests.length === 0
+                  ? series
+                    ? "No one has booked this session yet."
+                    : "No registrations yet."
+                  : "No one matches that search."}
               </div>
             ) : (
               <ul className="space-y-2">
@@ -364,7 +462,7 @@ export default function CheckInPage() {
                         <span className="shrink-0 px-2.5 py-1 rounded-full bg-red-50 text-red-600 text-[11px] font-bold">
                           Not paid
                         </span>
-                      ) : g.checkedInAt ? (
+                      ) : inAt(g) ? (
                         <button
                           onClick={() => toggleCheckIn(g)}
                           disabled={toggling === g.id}
@@ -372,7 +470,7 @@ export default function CheckInPage() {
                           className="shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-emerald-50 text-emerald-700 text-xs font-bold hover:bg-emerald-100 transition-colors cursor-pointer disabled:opacity-60"
                         >
                           {toggling === g.id ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
-                          {timeOf(g.checkedInAt)}
+                          {timeOf(inAt(g))}
                           <Undo2 size={12} className="opacity-60" />
                         </button>
                       ) : (

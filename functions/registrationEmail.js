@@ -104,6 +104,69 @@ function eventTiming(form) {
   };
 }
 
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * A form's sessions, earliest first. Mirrors formSessions in src/lib/forms.ts:
+ * a form with one date has it as its only session, id "main".
+ */
+function formSessions(form) {
+  const list = (Array.isArray(form.sessions) ? form.sessions : []).filter(
+    (s) => s && typeof s.id === "string" && ISO_DAY.test(s.date || "")
+  );
+  if (list.length > 1) {
+    return [...list].sort(
+      (a, b) => a.date.localeCompare(b.date) || (a.start || "").localeCompare(b.start || "")
+    );
+  }
+  const date = (form.eventDate || "").trim();
+  return ISO_DAY.test(date) ? [{ id: "main", date, start: form.eventStart || "", end: form.eventEnd || "" }] : [];
+}
+
+/**
+ * The form's own record of the sessions a registration booked. The ids come
+ * from the registration; the dates and times always come from the form.
+ */
+function bookedSessions(form, response) {
+  const all = formSessions(form);
+  const ids = Array.isArray(response.sessions) ? response.sessions.map((s) => s && s.id) : [];
+  if (ids.length === 0) {
+    const main = all.find((s) => s.id === "main") || all[0];
+    return main ? [main] : [];
+  }
+  return all.filter((s) => ids.includes(s.id));
+}
+
+/**
+ * A form's discount rules, usable and in order. Mirrors cleanDiscounts in
+ * src/lib/forms.ts: 2+ sessions, 1–90% off, the bigger discount per count.
+ */
+function cleanDiscounts(list) {
+  const best = new Map();
+  for (const d of Array.isArray(list) ? list : []) {
+    const min = Math.round(Number(d && d.minSessions));
+    const pct = Math.round(Number(d && d.percent));
+    if (!Number.isFinite(min) || !Number.isFinite(pct) || min < 2 || min > 100 || pct < 1 || pct > 90) continue;
+    best.set(min, Math.max(best.get(min) || 0, pct));
+  }
+  return [...best.entries()]
+    .map(([minSessions, percent]) => ({ minSessions, percent }))
+    .sort((a, b) => a.minSessions - b.minSessions);
+}
+
+/** Mirrors sessionPrice in src/lib/forms.ts — the browser shows what this charges. */
+function sessionPrice(price, count, discounts) {
+  const subtotal = Math.max(0, Math.round(price)) * Math.max(0, count);
+  const percent = cleanDiscounts(discounts)
+    .filter((d) => count >= d.minSessions)
+    .reduce((top, d) => Math.max(top, d.percent), 0);
+  const total = Math.round((subtotal * (100 - percent)) / 100);
+  return { subtotal, percent, total };
+}
+
+/** One session's timing, in the same shape as a one-date form's. */
+const sessionTiming = (s) => eventTiming({ eventDate: s.date, eventStart: s.start, eventEnd: s.end });
+
 const locationText = (form) =>
   [form.location, form.locationNote].map((s) => (s || "").trim()).filter(Boolean).join(", ");
 
@@ -145,18 +208,17 @@ const foldIcs = (line) => {
   return parts.join("\r\n ");
 };
 
-/** An .ics invite so Apple Calendar and Outlook users can add it in one tap. */
-function buildIcs(form, { uid, ticketUrl, eventUrl }) {
-  const t = eventTiming(form);
-  if (!t) return "";
-  const lines = [
-    "BEGIN:VCALENDAR",
-    "VERSION:2.0",
-    "PRODID:-//Vetaas Education Foundation//Events//EN",
-    "CALSCALE:GREGORIAN",
-    "METHOD:PUBLISH",
+/**
+ * An .ics invite so Apple Calendar and Outlook users can add it in one tap.
+ * With `sessions`, one calendar entry per booked session.
+ */
+function buildIcs(form, { uid, ticketUrl, eventUrl, sessions }) {
+  const timings = sessions && sessions.length ? sessions.map(sessionTiming) : [eventTiming(form)];
+  const entries = timings.filter(Boolean);
+  if (entries.length === 0) return "";
+  const vevent = (t, i) => [
     "BEGIN:VEVENT",
-    `UID:${uid}@vetaas.in`,
+    `UID:${uid}${entries.length > 1 ? `-${i + 1}` : ""}@vetaas.in`,
     `DTSTAMP:${utcStamp(Date.now())}`,
     ...(t.allDay
       ? [`DTSTART;VALUE=DATE:${dateStamp(t.dayMs)}`, `DTEND;VALUE=DATE:${dateStamp(t.dayMs + 86400000)}`]
@@ -166,6 +228,14 @@ function buildIcs(form, { uid, ticketUrl, eventUrl }) {
     `DESCRIPTION:${icsText(`Your ticket: ${ticketUrl}\nEvent page: ${eventUrl}`)}`,
     `URL:${eventUrl}`,
     "END:VEVENT",
+  ];
+  const lines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Vetaas Education Foundation//Events//EN",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    ...entries.flatMap(vevent),
     "END:VCALENDAR",
   ];
   return lines.map(foldIcs).join("\r\n") + "\r\n";
@@ -184,12 +254,16 @@ const nl2br = (s) => escapeHtml(s).replace(/\r?\n/g, "<br />");
  * @param {string} p.formId
  * @param {string} [p.ticketUrl] present for events
  * @param {number} [p.amountPaid] rupees, for paid registrations
+ * @param {Array}  [p.sessions]   the sessions booked, for a multi-session event
  */
-function buildRegistrationEmail({ form, formId, ticketUrl, amountPaid }) {
+function buildRegistrationEmail({ form, formId, ticketUrl, amountPaid, sessions }) {
   const title = (form.title || "").trim() || "Vetaas event";
   const eventUrl = `${SITE_URL}/forms/${formId}`;
   const isEvent = isEventForm(form);
-  const timing = isEvent ? eventTiming(form) : null;
+  // One date row per booked session; a one-date event has just its date.
+  const timings = !isEvent
+    ? []
+    : (sessions && sessions.length ? sessions.map(sessionTiming) : [eventTiming(form)]).filter(Boolean);
   const maps = isEvent ? mapLink(form) : "";
   const message = (form.emailMessage || "").trim();
   const subject =
@@ -207,12 +281,12 @@ function buildRegistrationEmail({ form, formId, ticketUrl, amountPaid }) {
     '<td style="padding-left:14px;vertical-align:middle;">' + body + "</td>" +
     "</tr></table></td></tr>";
 
-  const dateTile =
+  const dateTile = (timing) =>
     '<table role="presentation" width="44" cellpadding="0" cellspacing="0" style="border:1px solid #e5e7eb;border-radius:8px;border-collapse:separate;overflow:hidden;">' +
     '<tr><td style="background:#f7f7f8;font-size:9px;font-weight:bold;letter-spacing:1px;color:#9ca3af;text-align:center;padding:3px 0;">' +
-    escapeHtml(timing ? timing.month : "") + "</td></tr>" +
+    escapeHtml(timing.month) + "</td></tr>" +
     '<tr><td style="font-size:17px;font-weight:bold;color:#111827;text-align:center;padding:4px 0 5px;">' +
-    escapeHtml(timing ? timing.day : "") + "</td></tr></table>";
+    escapeHtml(timing.day) + "</td></tr></table>";
 
   const pinTile =
     '<table role="presentation" width="44" height="44" cellpadding="0" cellspacing="0" style="border:1px solid #e5e7eb;border-radius:8px;border-collapse:separate;">' +
@@ -220,17 +294,23 @@ function buildRegistrationEmail({ form, formId, ticketUrl, amountPaid }) {
     `<img src="${PIN_URL}" width="18" height="18" alt="" style="display:block;" />` +
     "</td></tr></table>";
 
+  const spacer = '<tr><td style="height:14px;"></td></tr>';
   let rows = "";
-  if (timing) {
-    rows += row(
-      dateTile,
+  if (timings.length > 1) {
+    rows += '<tr><td style="padding-bottom:10px;">' +
+      p(`Your ${timings.length} sessions`, "font-size:13px;font-weight:bold;color:#6b7280;") +
+      "</td></tr>";
+  }
+  timings.forEach((timing, i) => {
+    rows += (i > 0 ? spacer : "") + row(
+      dateTile(timing),
       p(escapeHtml(timing.dateLine), "font-size:15px;font-weight:bold;color:#111827;") +
         (timing.timeLine ? p(escapeHtml(timing.timeLine), "font-size:14px;color:#6b7280;margin-top:2px;") : "")
     );
-  }
+  });
   if (isEvent && (form.location || "").trim()) {
     const name = escapeHtml(form.location.trim()) + " &#8599;";
-    rows += (timing ? '<tr><td style="height:14px;"></td></tr>' : "") +
+    rows += (timings.length ? spacer : "") +
       row(
         pinTile,
         p(
@@ -295,7 +375,8 @@ function buildRegistrationEmail({ form, formId, ticketUrl, amountPaid }) {
     title,
     isEvent ? "You have registered" : "Thanks for your response",
     "",
-    ...(timing ? [timing.dateLine, ...(timing.timeLine ? [timing.timeLine] : [])] : []),
+    ...(timings.length > 1 ? [`Your ${timings.length} sessions:`] : []),
+    ...timings.flatMap((timing) => [timing.dateLine, ...(timing.timeLine ? [timing.timeLine] : [])]),
     ...(isEvent && form.location
       ? [form.location.trim(), ...(form.locationNote ? [form.locationNote.trim()] : []), ...(maps ? [maps] : [])]
       : []),
@@ -314,6 +395,9 @@ module.exports = {
   SITE_URL,
   STRICT_EMAIL,
   escapeHtml,
+  formSessions,
+  bookedSessions,
+  sessionPrice,
   isEventForm,
   confirmationEnabled,
   registrantEmail,

@@ -18,10 +18,13 @@ import { db, functions, storage } from "@/lib/firebase";
 import { useAdminAuth } from "@/components/admin/AdminGate";
 import { registrantEmail } from "@/lib/tickets";
 import {
+  bookedSessionIds,
   fileNameFromPath,
   fileNameFromUrl,
+  formSessions,
   formatAnswer,
   isStoragePath,
+  sessionDay,
   type FormDoc,
   type FormResponseDoc,
   type GridAnswer,
@@ -162,15 +165,40 @@ export default function FormResponsesPage() {
     ).length;
   }, [responses]);
 
+  // Multi-session events: each registration's sessions, and how many are
+  // booked into each session (unfinished payments left out).
+  const sessions = form ? formSessions(form) : [];
+  const series = sessions.length > 1;
+  const sessionDates = (r: FormResponseDoc) => {
+    if (!form) return [];
+    const ids = bookedSessionIds(r, form);
+    return sessions.filter((s) => ids.includes(s.id)).map((s) => sessionDay(s.date));
+  };
+  const perSession = useMemo(() => {
+    if (!form || formSessions(form).length < 2) return [];
+    const paidUp = responses.filter((r) => !r.paymentStatus || r.paymentStatus === "paid");
+    return formSessions(form).map((s) => ({
+      ...s,
+      count: paidUp.filter((r) => bookedSessionIds(r, form).includes(s.id)).length,
+    }));
+  }, [form, responses]);
+
   const exportCsv = () => {
     if (!form) return;
-    const headers = [...form.fields.map((f) => f.label || "Untitled question"), "Submitted at"];
+    const headers = [
+      ...(series ? ["Sessions"] : []),
+      ...form.fields.map((f) => f.label || "Untitled question"),
+      "Submitted at",
+    ];
     const rows = responses.map((r) => {
-      const cells = form.fields.map((field) => {
-        const answer = r.answers?.find((a) => a.fieldId === field.id);
-        const value = answer?.value;
-        return formatAnswer(value);
-      });
+      const cells = [
+        ...(series ? [sessionDates(r).join("; ")] : []),
+        ...form.fields.map((field) => {
+          const answer = r.answers?.find((a) => a.fieldId === field.id);
+          const value = answer?.value;
+          return formatAnswer(value);
+        }),
+      ];
       cells.push(fmtDateTime(r.createdAt));
       return cells.map((c) => csvEscape(String(c))).join(",");
     });
@@ -234,6 +262,25 @@ export default function FormResponsesPage() {
           </div>
         </div>
 
+        {perSession.length > 0 && (
+          <div className="glass-card rounded-2xl p-5 mb-6">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-3">
+              Booked per session
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {perSession.map((s) => (
+                <span
+                  key={s.id}
+                  className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/70 border border-gray-200 text-xs font-semibold text-gray-700"
+                >
+                  {sessionDay(s.date)}
+                  <span className="text-[#7C3AED] font-bold tabular-nums">{s.count}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
         {responses.length === 0 ? (
           <div className="text-center py-24">
             <Inbox className="mx-auto mb-3 text-gray-300" size={40} />
@@ -266,9 +313,18 @@ export default function FormResponsesPage() {
                             : "Payment not received"}
                         </span>
                       )}
-                      {r.checkedInAt && (
+                      {series && (
+                        <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-600">
+                          {sessionDates(r).join(", ") || "No session"}
+                        </span>
+                      )}
+                      {(series
+                        ? Object.values(r.checkIns ?? {}).some(Boolean)
+                        : r.checkedInAt) && (
                         <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold bg-teal-50 text-teal-700">
-                          Checked in
+                          {series
+                            ? `Checked in ×${Object.values(r.checkIns ?? {}).filter(Boolean).length}`
+                            : "Checked in"}
                         </span>
                       )}
                       {r.confirmationSentAt && (

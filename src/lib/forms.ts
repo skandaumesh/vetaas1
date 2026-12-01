@@ -39,6 +39,24 @@ export interface FormField {
 export type GridAnswer = Record<string, string | string[]>;
 export type AnswerValue = string | string[] | GridAnswer;
 
+/**
+ * One date of an event that runs several times. People pick the sessions they
+ * want and, on a paid form, pay the form's price once for each.
+ */
+export interface FormSession {
+  /** Stable, so a registration keeps pointing at its session if dates move. */
+  id: string;
+  date: string; // "2026-12-06"
+  start?: string; // "11:00"
+  end?: string; // "12:30"
+}
+
+/** "Book `minSessions` or more sessions, get `percent`% off the whole booking." */
+export interface SessionDiscount {
+  minSessions: number;
+  percent: number;
+}
+
 export interface FormDoc {
   title: string;
   description: string;
@@ -53,6 +71,14 @@ export interface FormDoc {
   eventDate?: string; // "2026-09-05"
   eventStart?: string; // "11:00"
   eventEnd?: string; // "12:15"
+  /**
+   * Present only when the event runs on two or more dates. Earliest first;
+   * eventDate, eventStart and eventEnd always mirror the first one, so
+   * anything that only knows about one date still sees the start.
+   */
+  sessions?: FormSession[];
+  /** Multi-session events: money off for booking several sessions. */
+  sessionDiscounts?: SessionDiscount[];
   location?: string;
   locationNote?: string;
   hostName?: string;
@@ -106,6 +132,10 @@ export interface FormResponseDoc {
   /** Event forms: the id of this registration's tickets/{token} document. */
   ticketToken?: string;
   checkedInAt?: { seconds: number } | null;
+  /** The sessions booked, as they were when booking — for multi-session events. */
+  sessions?: FormSession[];
+  /** Multi-session events: when they were checked in, per session id. */
+  checkIns?: Record<string, { seconds: number } | null>;
   /** Email and phone given at Razorpay checkout, for forms that didn't ask. */
   payerEmail?: string;
   payerPhone?: string;
@@ -151,6 +181,104 @@ export const FILE_UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 
 export function newFieldId(): string {
   return Math.random().toString(36).slice(2, 10);
+}
+
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Today in India, as "2026-12-01". */
+export const istToday = () => new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+
+/**
+ * A form's sessions, earliest first. A form with one date — including every
+ * form made before sessions existed — has that date as its only session, with
+ * the id "main", which is also the session older registrations belong to.
+ */
+export function formSessions(
+  form: Pick<FormDoc, "sessions" | "eventDate" | "eventStart" | "eventEnd">
+): FormSession[] {
+  const list = (form.sessions ?? []).filter((s) => s && typeof s.id === "string" && ISO_DAY.test(s.date ?? ""));
+  if (list.length > 1) {
+    return [...list].sort(
+      (a, b) => a.date.localeCompare(b.date) || (a.start ?? "").localeCompare(b.start ?? "")
+    );
+  }
+  const date = form.eventDate?.trim() ?? "";
+  return ISO_DAY.test(date)
+    ? [{ id: "main", date, start: form.eventStart ?? "", end: form.eventEnd ?? "" }]
+    : [];
+}
+
+/** True when the event runs on more than one date, so people choose sessions. */
+export const isSeries = (form: Pick<FormDoc, "sessions" | "eventDate" | "eventStart" | "eventEnd">) =>
+  formSessions(form).length > 1;
+
+/** The sessions a registration is booked for, by id. Older ones have the first session. */
+export function bookedSessionIds(
+  response: Pick<FormResponseDoc, "sessions">,
+  form: Pick<FormDoc, "sessions" | "eventDate" | "eventStart" | "eventEnd">
+): string[] {
+  if (response.sessions?.length) return response.sessions.map((s) => s.id);
+  const all = formSessions(form);
+  const main = all.find((s) => s.id === "main") ?? all[0];
+  return main ? [main.id] : [];
+}
+
+/** "Sun, 6 Dec" from "2026-12-06", or "Sun, 6 Dec 2026" with the year. */
+export function sessionDay(date: string, withYear = false): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!m) return "";
+  const day = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).toLocaleDateString("en-IN", {
+    timeZone: "UTC",
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+  });
+  return withYear ? `${day} ${m[1]}` : day;
+}
+
+/**
+ * A form's discount rules, usable and in order: 2 sessions or more, 1–90%
+ * off, one rule per session count (the bigger discount wins), fewest
+ * sessions first. Keep in sync with cleanDiscounts in functions/registrationEmail.js.
+ */
+export function cleanDiscounts(list?: SessionDiscount[] | null): SessionDiscount[] {
+  const best = new Map<number, number>();
+  for (const d of list ?? []) {
+    const min = Math.round(Number(d?.minSessions));
+    const pct = Math.round(Number(d?.percent));
+    if (!Number.isFinite(min) || !Number.isFinite(pct) || min < 2 || min > 100 || pct < 1 || pct > 90) continue;
+    best.set(min, Math.max(best.get(min) ?? 0, pct));
+  }
+  return [...best.entries()]
+    .map(([minSessions, percent]) => ({ minSessions, percent }))
+    .sort((a, b) => a.minSessions - b.minSessions);
+}
+
+/**
+ * What a booking of `count` sessions costs: the full price, the discount that
+ * applies (the largest of the rules it qualifies for) and the total to pay,
+ * in whole rupees.
+ */
+export function sessionPrice(price: number, count: number, discounts?: SessionDiscount[] | null) {
+  const subtotal = Math.max(0, Math.round(price)) * Math.max(0, count);
+  const percent = cleanDiscounts(discounts)
+    .filter((d) => count >= d.minSessions)
+    .reduce((top, d) => Math.max(top, d.percent), 0);
+  const total = Math.round((subtotal * (100 - percent)) / 100);
+  return { subtotal, percent, total };
+}
+
+/** "11:00 AM – 12:30 PM" from a session's 24-hour times. */
+export function sessionTime(s: Pick<FormSession, "start" | "end">): string {
+  const to12 = (t?: string) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec((t ?? "").trim());
+    if (!m) return "";
+    const h = Number(m[1]);
+    return `${h % 12 || 12}:${m[2]} ${h >= 12 ? "PM" : "AM"}`;
+  };
+  const from = to12(s.start);
+  const to = to12(s.end);
+  return from ? (to ? `${from} – ${to}` : from) : "";
 }
 
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));

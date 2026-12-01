@@ -17,7 +17,7 @@ import {
 import { db } from "@/lib/firebase";
 import { useAdminAuth } from "@/components/admin/AdminGate";
 import PasswordConfirmDialog from "@/components/admin/PasswordConfirmDialog";
-import type { FormDoc, FormResponseDoc } from "@/lib/forms";
+import { formSessions, sessionDay, type FormDoc, type FormResponseDoc } from "@/lib/forms";
 import { registrantEmail } from "@/lib/tickets";
 import {
   BarChart3,
@@ -80,6 +80,19 @@ const eventDay = (form: FormRow) => {
   const d = form.eventDate?.trim() ?? "";
   return DATE_RE.test(d) ? d : "";
 };
+
+/** Every date the event runs on, earliest first — one for most forms. */
+const formDays = (form: FormRow) => formSessions(form).map((s) => s.date);
+
+/** The last date it runs on: an event that runs several times is upcoming until then. */
+const lastDay = (form: FormRow) => {
+  const days = formDays(form);
+  return days[days.length - 1] ?? "";
+};
+
+/** The next date it runs on from today, for putting what's coming up in order. */
+const nextDay = (form: FormRow, today: string) =>
+  formDays(form).find((d) => d >= today) ?? lastDay(form);
 
 /** "Sat, 15 Nov 2026" from "2026-11-15". */
 function shortDay(iso: string): string {
@@ -263,18 +276,20 @@ export default function AdminFormsPage() {
     return {
       open: forms.filter((f) => f.status === "open").length,
       upcoming: forms.filter((f) => {
-        const d = eventDay(f);
+        const d = lastDay(f);
         return d !== "" && d >= today;
       }).length,
     };
   }, [forms]);
 
-  /** All distinct months present in the data, sorted newest first. */
+  /** Every month any session falls in, newest first. */
   const availableMonths = useMemo(() => {
     const months = new Set<string>();
     forms.forEach((f) => {
-      const ym = toYearMonth(f.eventDate);
-      if (ym) months.add(ym);
+      for (const d of formDays(f)) {
+        const ym = toYearMonth(d);
+        if (ym) months.add(ym);
+      }
     });
     return Array.from(months).sort().reverse();
   }, [forms]);
@@ -288,21 +303,24 @@ export default function AdminFormsPage() {
   // forms with no date (plain forms and fresh copies) by last edit. Picking a
   // month keeps only that month's events, so forms without a date drop out.
   const groups = useMemo(() => {
+    // A form is in a month when any of its sessions is.
     const filtered =
-      activeMonth === "all" ? forms : forms.filter((f) => toYearMonth(f.eventDate) === activeMonth);
+      activeMonth === "all"
+        ? forms
+        : forms.filter((f) => formDays(f).some((d) => toYearMonth(d) === activeMonth));
     if (sort === "edited") return [{ key: "all", label: "", dot: "", forms: filtered }];
     const today = istToday();
     const upcoming: FormRow[] = [];
     const past: FormRow[] = [];
     const undated: FormRow[] = [];
     for (const f of filtered) {
-      const d = eventDay(f);
+      const d = lastDay(f);
       if (!d) undated.push(f);
       else if (d >= today) upcoming.push(f);
       else past.push(f);
     }
-    upcoming.sort((a, b) => eventDay(a).localeCompare(eventDay(b)) || byStart(a, b));
-    past.sort((a, b) => eventDay(b).localeCompare(eventDay(a)) || byStart(a, b));
+    upcoming.sort((a, b) => nextDay(a, today).localeCompare(nextDay(b, today)) || byStart(a, b));
+    past.sort((a, b) => lastDay(b).localeCompare(lastDay(a)) || byStart(a, b));
     return [
       { key: "upcoming", label: "Upcoming", dot: "bg-green-500", forms: upcoming },
       { key: "past", label: "Past", dot: "bg-slate-300", forms: past },
@@ -312,6 +330,7 @@ export default function AdminFormsPage() {
 
   const renderCard = (form: FormRow) => {
     const day = eventDay(form);
+    const days = formDays(form);
     const registered = registeredCounts[form.id] ?? 0;
     const unpaid = unpaidCounts[form.id] ?? 0;
     return (
@@ -334,12 +353,17 @@ export default function AdminFormsPage() {
               {form.status}
             </button>
           </div>
-          {day && (
+          {days.length > 1 ? (
+            <p className="inline-flex items-center gap-1.5 text-xs font-bold text-[#7C3AED] mb-1.5">
+              <CalendarDays size={13} />
+              {sessionDay(days[0])} – {shortDay(days[days.length - 1])} · {days.length} sessions
+            </p>
+          ) : day ? (
             <p className="inline-flex items-center gap-1.5 text-xs font-bold text-[#7C3AED] mb-1.5">
               <CalendarDays size={13} />
               {shortDay(day)}
             </p>
-          )}
+          ) : null}
           {form.description && (
             <p className="text-sm text-slate-400 line-clamp-2">{form.description}</p>
           )}

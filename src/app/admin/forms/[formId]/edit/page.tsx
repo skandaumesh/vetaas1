@@ -25,12 +25,17 @@ import {
   FIELD_TYPE_LABELS,
   GRID_FIELD_TYPES,
   OPTION_FIELD_TYPES,
+  cleanDiscounts,
   emptyField,
+  formSessions,
+  newFieldId,
   sanitizeField,
+  sessionPrice,
   withType,
   type FieldType,
   type FormDoc,
   type FormField,
+  type FormSession,
 } from "@/lib/forms";
 import { formAsksForEmail } from "@/lib/tickets";
 import {
@@ -77,22 +82,36 @@ function to12h(t: string): string {
  */
 function eventDetailsFrom(
   form: { title: string; eventDate: string; eventStart: string; eventEnd: string; location: string; mapUrl: string },
-  formId: string
+  formId: string,
+  sessions: FormSession[]
 ) {
   const date = form.eventDate.trim();
   const start = to12h(form.eventStart);
   const end = to12h(form.eventEnd);
   const today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+  // A run of sessions shows on the Events page as one event spanning them all.
+  const last = sessions.length > 1 ? sessions[sessions.length - 1].date : "";
   return {
     title: form.title.trim() || "Untitled event",
     date,
+    ...(last ? { endDate: last } : {}),
     timeSlot: start && end ? `${start} - ${end}` : start,
     location: form.location.trim(),
     mapUrl: /^https:\/\/\S+$/i.test(form.mapUrl.trim()) ? form.mapUrl.trim() : "",
     registrationUrl: formUrl(formId),
-    status: date && date < today ? "completed" : "upcoming",
+    status: (last || date) && (last || date) < today ? "completed" : "upcoming",
     formId,
   };
+}
+
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** "2026-12-06" plus a week, for the next session's starting guess. */
+function weekAfter(date: string): string {
+  if (!ISO_DAY.test(date)) return "";
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 7);
+  return d.toISOString().slice(0, 10);
 }
 
 export default function EditFormPage() {
@@ -118,6 +137,13 @@ export default function EditFormPage() {
   const [eventDate, setEventDate] = useState("");
   const [eventStart, setEventStart] = useState("");
   const [eventEnd, setEventEnd] = useState("");
+  // The date/start/end above are the first session. An event that runs more
+  // than once lists its other dates here; "main" is the id a one-date form's
+  // session has always had, so older registrations keep pointing at it.
+  const [firstSessionId, setFirstSessionId] = useState("main");
+  const [moreSessions, setMoreSessions] = useState<FormSession[]>([]);
+  // "Book N or more sessions, get P% off" — kept as typed until saved.
+  const [sessionDiscounts, setSessionDiscounts] = useState<{ minSessions: string; percent: string }[]>([]);
   const [location, setLocation] = useState("");
   const [locationNote, setLocationNote] = useState("");
   const [hostName, setHostName] = useState("");
@@ -157,6 +183,9 @@ export default function EditFormPage() {
       eventDate,
       eventStart,
       eventEnd,
+      firstSessionId,
+      moreSessions,
+      sessionDiscounts,
       location,
       locationNote,
       hostName,
@@ -176,6 +205,9 @@ export default function EditFormPage() {
       eventDate,
       eventStart,
       eventEnd,
+      firstSessionId,
+      moreSessions,
+      sessionDiscounts,
       location,
       locationNote,
       hostName,
@@ -198,6 +230,9 @@ export default function EditFormPage() {
     setEventDate(w.eventDate);
     setEventStart(w.eventStart);
     setEventEnd(w.eventEnd);
+    setFirstSessionId(w.firstSessionId ?? "main");
+    setMoreSessions(w.moreSessions ?? []);
+    setSessionDiscounts(w.sessionDiscounts ?? []);
     setLocation(w.location);
     setLocationNote(w.locationNote);
     setHostName(w.hostName);
@@ -211,6 +246,75 @@ export default function EditFormPage() {
 
   const unsaved = !loading && !notFound && JSON.stringify(working) !== savedJson.current;
 
+  /** Every session with a date, earliest first — the first row and the extra ones together. */
+  const sessionsOf = (w: Working): FormSession[] =>
+    [
+      { id: w.firstSessionId, date: w.eventDate.trim(), start: w.eventStart.trim(), end: w.eventEnd.trim() },
+      ...w.moreSessions.map((s) => ({
+        id: s.id,
+        date: s.date.trim(),
+        start: (s.start ?? "").trim(),
+        end: (s.end ?? "").trim(),
+      })),
+    ]
+      .filter((s) => ISO_DAY.test(s.date))
+      .sort((a, b) => a.date.localeCompare(b.date) || (a.start ?? "").localeCompare(b.start ?? ""));
+
+  /**
+   * The builder's state as it will be saved: sessions in date order with the
+   * earliest in the first row, and rows left without a date dropped.
+   */
+  const normalized = (w: Working): Working => {
+    const all = sessionsOf(w);
+    // Discounts only mean something on a paid event with several sessions;
+    // they're tidied the same way the server reads them.
+    const sessionDiscounts =
+      all.length > 1 && Number(w.price) > 0
+        ? cleanDiscounts(
+            w.sessionDiscounts.map((d) => ({ minSessions: Number(d.minSessions), percent: Number(d.percent) }))
+          ).map((d) => ({ minSessions: String(d.minSessions), percent: String(d.percent) }))
+        : [];
+    if (all.length === 0) return { ...w, moreSessions: [], sessionDiscounts };
+    const [first, ...rest] = all;
+    return {
+      ...w,
+      sessionDiscounts,
+      eventDate: first.date,
+      eventStart: first.start ?? "",
+      eventEnd: first.end ?? "",
+      firstSessionId: first.id,
+      moreSessions: rest,
+    };
+  };
+
+  const addSession = () => {
+    const rows = [{ date: eventDate, start: eventStart, end: eventEnd }, ...moreSessions];
+    const last = rows[rows.length - 1];
+    setMoreSessions((prev) => [
+      ...prev,
+      { id: newFieldId(), date: weekAfter(last.date), start: last.start ?? "", end: last.end ?? "" },
+    ]);
+  };
+
+  const updateSession = (index: number, patch: Partial<FormSession>) =>
+    setMoreSessions((prev) => prev.map((s, i) => (i === index ? { ...s, ...patch } : s)));
+
+  const removeSession = (index: number) =>
+    setMoreSessions((prev) => prev.filter((_, i) => i !== index));
+
+  const addDiscount = () =>
+    setSessionDiscounts((prev) => {
+      if (prev.length === 0) return [{ minSessions: "2", percent: "10" }];
+      const lastMin = Number(prev[prev.length - 1].minSessions) || 1;
+      return [...prev, { minSessions: String(lastMin + 1), percent: "" }];
+    });
+
+  const updateDiscount = (index: number, patch: Partial<{ minSessions: string; percent: string }>) =>
+    setSessionDiscounts((prev) => prev.map((d, i) => (i === index ? { ...d, ...patch } : d)));
+
+  const removeDiscount = (index: number) =>
+    setSessionDiscounts((prev) => prev.filter((_, i) => i !== index));
+
   useEffect(() => {
     if (!user) return;
     (async () => {
@@ -222,6 +326,7 @@ export default function EditFormPage() {
           return;
         }
         const data = snap.data() as FormDoc;
+        const sessions = formSessions(data);
         const fromDoc: Working = {
           title: data.title ?? "",
           description: data.description ?? "",
@@ -231,6 +336,12 @@ export default function EditFormPage() {
           eventDate: data.eventDate ?? "",
           eventStart: data.eventStart ?? "",
           eventEnd: data.eventEnd ?? "",
+          firstSessionId: sessions[0]?.id ?? "main",
+          moreSessions: sessions.slice(1),
+          sessionDiscounts: cleanDiscounts(data.sessionDiscounts).map((d) => ({
+            minSessions: String(d.minSessions),
+            percent: String(d.percent),
+          })),
           location: data.location ?? "",
           locationNote: data.locationNote ?? "",
           hostName: data.hostName ?? "",
@@ -275,9 +386,12 @@ export default function EditFormPage() {
         try {
           const raw = localStorage.getItem(draftKey(formId));
           if (raw) {
-            const parsed = JSON.parse(raw) as { at: number; working: Working };
-            if (parsed?.working && JSON.stringify(parsed.working) !== savedJson.current) {
-              kept = parsed;
+            const parsed = JSON.parse(raw) as { at: number; working: Partial<Working> };
+            // A draft kept before a setting existed lacks it; the saved value
+            // fills the gap, so it isn't mistaken for an unsaved change.
+            const merged = parsed?.working ? ({ ...fromDoc, ...parsed.working } as Working) : null;
+            if (merged && JSON.stringify(merged) !== savedJson.current) {
+              kept = { at: parsed.at, working: merged };
             } else {
               localStorage.removeItem(draftKey(formId));
             }
@@ -412,7 +526,7 @@ export default function EditFormPage() {
    * form owns is written; highlights, cancellation and a multi-day range set
    * on the Events page are left alone.
    */
-  const syncEvent = async (eventId: string) => {
+  const syncEvent = async (eventId: string, w: Working) => {
     const ref = doc(db, "events", eventId);
     const snap = await getDoc(ref);
     if (!snap.exists()) {
@@ -422,12 +536,14 @@ export default function EditFormPage() {
       return;
     }
     const ev = snap.data();
-    const details = eventDetailsFrom(working, formId);
+    const details = eventDetailsFrom(w, formId, sessionsOf(w));
     const update: Record<string, unknown> = { ...details };
     // An event can't be without a date or place, so a cleared one isn't copied.
     if (!details.date) delete update.date;
     if (!details.location) delete update.location;
-    if (details.date && ev.endDate && ev.endDate < details.date) update.endDate = "";
+    // A one-date form leaves a range set on the Events page alone, unless the
+    // new date has moved past its end.
+    if (!("endDate" in details) && details.date && ev.endDate && ev.endDate < details.date) update.endDate = "";
     if (logoUrl && logoUrl !== ev.image && (!ev.image || ev.image === savedLogo.current)) {
       update.image = logoUrl;
       update.imageAspect = 1;
@@ -437,7 +553,10 @@ export default function EditFormPage() {
 
   const save = async (): Promise<boolean> => {
     const cleanMapUrl = /^https:\/\/\S+$/i.test(mapUrl.trim()) ? mapUrl.trim() : "";
-    const isEvent = !!(eventDate.trim() || location.trim());
+    // Sessions in date order, the earliest in the first row.
+    const w = normalized(working);
+    const sessions = sessionsOf(w);
+    const isEvent = !!(w.eventDate.trim() || location.trim());
     setSaving(true);
     try {
       await updateDoc(doc(db, "forms", formId), {
@@ -446,9 +565,14 @@ export default function EditFormPage() {
         fields: fields.map(sanitizeField),
         logoUrl,
         limitOneResponse,
-        eventDate: eventDate.trim(),
-        eventStart: eventStart.trim(),
-        eventEnd: eventEnd.trim(),
+        eventDate: w.eventDate.trim(),
+        eventStart: w.eventStart.trim(),
+        eventEnd: w.eventEnd.trim(),
+        // Only an event on two or more dates keeps a sessions list.
+        sessions: sessions.length > 1 ? sessions : deleteField(),
+        sessionDiscounts: w.sessionDiscounts.length
+          ? w.sessionDiscounts.map((d) => ({ minSessions: Number(d.minSessions), percent: Number(d.percent) }))
+          : deleteField(),
         location: location.trim(),
         locationNote: locationNote.trim(),
         hostName: hostName.trim(),
@@ -462,14 +586,16 @@ export default function EditFormPage() {
       });
       if (linkedEventId) {
         try {
-          await syncEvent(linkedEventId);
+          await syncEvent(linkedEventId, w);
         } catch (err) {
           console.error("Failed to update the linked event:", err);
           setEventNotice("The form saved, but its event on the Events page didn't update. Save again to retry.");
         }
       }
       savedLogo.current = logoUrl;
-      savedJson.current = JSON.stringify(working);
+      // Show what was saved: sessions sorted, empty rows gone.
+      apply(w);
+      savedJson.current = JSON.stringify(w);
       setRestoredAt(null);
       setIsCopy(false);
       try {
@@ -488,7 +614,8 @@ export default function EditFormPage() {
 
   /** Puts this form on the Events page, built from the details above. */
   const addToEvents = async () => {
-    if (!eventDate.trim() || !location.trim()) {
+    const w = normalized(working);
+    if (!w.eventDate.trim() || !location.trim()) {
       setEventNotice("Fill in the date and location above first — the Events page needs both.");
       return;
     }
@@ -497,8 +624,8 @@ export default function EditFormPage() {
     try {
       if (unsaved && !(await save())) throw new Error("Form didn't save");
       const ref = await addDoc(collection(db, "events"), {
-        ...eventDetailsFrom(working, formId),
         endDate: "",
+        ...eventDetailsFrom(w, formId, sessionsOf(w)),
         highlightsUrl: "",
         image: logoUrl || "",
         ...(logoUrl ? { imageAspect: 1 } : {}),
@@ -523,7 +650,7 @@ export default function EditFormPage() {
     try {
       if (unsaved && !(await save())) throw new Error("Form didn't save");
       await updateDoc(doc(db, "forms", formId), { eventId: matchingEvent.id });
-      await syncEvent(matchingEvent.id);
+      await syncEvent(matchingEvent.id, normalized(working));
       setLinkedEventId(matchingEvent.id);
       setMatchingEvent(null);
       setEventNotice("Linked. The event now matches this form.");
@@ -554,7 +681,9 @@ export default function EditFormPage() {
     );
   }
 
-  const isEventNow = !!(eventDate.trim() || location.trim());
+  const sessionCount = sessionsOf(working).length;
+  const isSeriesNow = sessionCount > 1;
+  const isEventNow = !!(eventDate.trim() || sessionCount > 0 || location.trim());
   const emailOn = confirmationEmail ?? isEventNow;
   const asksEmail = formAsksForEmail({ fields });
   const mapUrlInvalid = !!mapUrl.trim() && !/^https:\/\/\S+$/i.test(mapUrl.trim());
@@ -726,7 +855,7 @@ export default function EditFormPage() {
           <div className="grid sm:grid-cols-3 gap-4 mb-4">
             <label className="block">
               <span className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1.5">
-                Date
+                {moreSessions.length > 0 ? "Session 1 — date" : "Date"}
               </span>
               <input
                 type="date"
@@ -757,6 +886,74 @@ export default function EditFormPage() {
                 className="glass-input w-full rounded-lg px-3 py-2 text-sm text-gray-700"
               />
             </label>
+          </div>
+
+          {/* The same event on more dates. People choose which sessions they want. */}
+          {moreSessions.map((s, i) => (
+            <div key={s.id} className="grid grid-cols-[1fr_auto] sm:grid-cols-[1fr_1fr_1fr_auto] gap-x-4 gap-y-2 mb-4 items-end">
+              <label className="block col-span-1">
+                <span className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1.5">
+                  Session {i + 2} — date
+                </span>
+                <input
+                  type="date"
+                  value={s.date}
+                  onChange={(e) => updateSession(i, { date: e.target.value })}
+                  className="glass-input w-full rounded-lg px-3 py-2 text-sm text-gray-700"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => removeSession(i)}
+                aria-label={`Remove session ${i + 2}`}
+                title="Remove this session"
+                className="sm:order-last w-9 h-9 mb-0.5 rounded-full flex items-center justify-center text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+              <label className="block">
+                <span className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1.5">
+                  Start time
+                </span>
+                <input
+                  type="time"
+                  value={s.start ?? ""}
+                  onChange={(e) => updateSession(i, { start: e.target.value })}
+                  className="glass-input w-full rounded-lg px-3 py-2 text-sm text-gray-700"
+                />
+              </label>
+              <label className="block">
+                <span className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1.5">
+                  End time
+                </span>
+                <input
+                  type="time"
+                  value={s.end ?? ""}
+                  onChange={(e) => updateSession(i, { end: e.target.value })}
+                  className="glass-input w-full rounded-lg px-3 py-2 text-sm text-gray-700"
+                />
+              </label>
+            </div>
+          ))}
+
+          <div className="mb-5">
+            <button
+              type="button"
+              onClick={addSession}
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-[#7C3AED] hover:underline cursor-pointer"
+            >
+              <Plus size={14} />
+              {moreSessions.length > 0 ? "Add another session" : "Runs more than once? Add another session"}
+            </button>
+            {isSeriesNow && (
+              <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                {sessionCount} sessions. People pick the sessions they want
+                {Number(price) > 0
+                  ? ` and pay ₹${Number(price).toLocaleString("en-IN")} for each.`
+                  : " — it's free."}{" "}
+                Sessions are put in date order when you save.
+              </p>
+            )}
           </div>
 
           <div className="grid sm:grid-cols-2 gap-4 mb-4">
@@ -833,7 +1030,7 @@ export default function EditFormPage() {
           <div className="mt-4 pt-4 border-t border-gray-100">
             <label className="block max-w-xs">
               <span className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1.5">
-                Ticket price (₹)
+                {isSeriesNow ? "Price per session (₹)" : "Ticket price (₹)"}
               </span>
               <input
                 type="number"
@@ -847,9 +1044,88 @@ export default function EditFormPage() {
             </label>
             <p className="text-xs text-slate-300 mt-2 leading-relaxed">
               {Number(price) > 0
-                ? `People pay ₹${Number(price).toLocaleString("en-IN")} through Razorpay before their place is confirmed. Money settles to the Vetaas account.`
+                ? isSeriesNow
+                  ? `People pay ₹${Number(price).toLocaleString("en-IN")} for each session they pick — ₹${(Number(price) * 2).toLocaleString("en-IN")} for two — through Razorpay, before their place is confirmed.`
+                  : `People pay ₹${Number(price).toLocaleString("en-IN")} through Razorpay before their place is confirmed. Money settles to the Vetaas account.`
                 : "Leave at 0 for a free event — people just fill the form."}
             </p>
+
+            {/* Money off for booking several sessions of a paid series */}
+            {isSeriesNow && Number(price) > 0 && (
+              <div className="mt-5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-2">
+                  Multi-session discounts
+                </p>
+                {sessionDiscounts.map((d, i) => {
+                  const min = Number(d.minSessions);
+                  const ok = cleanDiscounts([{ minSessions: min, percent: Number(d.percent) }]).length > 0;
+                  const example = ok
+                    ? sessionPrice(
+                        Number(price),
+                        min,
+                        sessionDiscounts.map((x) => ({ minSessions: Number(x.minSessions), percent: Number(x.percent) }))
+                      )
+                    : null;
+                  return (
+                    <div key={i} className="mb-2.5">
+                      <div className="flex flex-wrap items-center gap-2 text-sm text-gray-600">
+                        <span>Book</span>
+                        <input
+                          type="number"
+                          min={2}
+                          step={1}
+                          value={d.minSessions}
+                          onChange={(e) => updateDiscount(i, { minSessions: e.target.value })}
+                          aria-label="Number of sessions"
+                          className="glass-input w-16 rounded-lg px-2 py-1.5 text-sm text-gray-700 text-center"
+                        />
+                        <span>or more sessions:</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={90}
+                          step={1}
+                          value={d.percent}
+                          onChange={(e) => updateDiscount(i, { percent: e.target.value })}
+                          aria-label="Percent off"
+                          className="glass-input w-16 rounded-lg px-2 py-1.5 text-sm text-gray-700 text-center"
+                        />
+                        <span>% off</span>
+                        <button
+                          type="button"
+                          onClick={() => removeDiscount(i)}
+                          aria-label="Remove this discount"
+                          className="w-8 h-8 rounded-full flex items-center justify-center text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors cursor-pointer"
+                        >
+                          <X size={15} />
+                        </button>
+                      </div>
+                      <p className={`text-xs mt-1 ${ok ? "text-slate-400" : "text-amber-600"}`}>
+                        {ok && example
+                          ? `${min} sessions: ₹${example.subtotal.toLocaleString("en-IN")} → ₹${example.total.toLocaleString("en-IN")}` +
+                            (min > sessionCount ? ` — this event only has ${sessionCount}, so no one can reach it yet.` : "")
+                          : "Use 2 or more sessions and 1–90% off — otherwise this rule is ignored."}
+                      </p>
+                    </div>
+                  );
+                })}
+                {sessionDiscounts.length < 3 && (
+                  <button
+                    type="button"
+                    onClick={addDiscount}
+                    className="inline-flex items-center gap-1.5 text-xs font-bold text-[#7C3AED] hover:underline cursor-pointer"
+                  >
+                    <Plus size={14} />
+                    {sessionDiscounts.length ? "Add another discount" : "Add a discount for booking more sessions"}
+                  </button>
+                )}
+                {sessionDiscounts.length > 0 && (
+                  <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+                    The biggest discount a booking qualifies for comes off the whole booking.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
