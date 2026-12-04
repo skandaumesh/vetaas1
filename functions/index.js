@@ -15,6 +15,8 @@ const {
   formSessions,
   bookedSessions,
   sessionPrice,
+  cleanTicketTypes,
+  ticketTotal,
   isEventForm,
   confirmationEnabled,
   registrantEmail,
@@ -1344,7 +1346,7 @@ const TICKET_TOKEN_RE = /^[a-f0-9]{64}$/;
 const newTicketToken = () => crypto.randomBytes(32).toString("hex");
 
 /** Creates or refreshes the ticket for a registration and returns its token. */
-async function ensureTicket(db, responseRef, response, sessions) {
+async function ensureTicket(db, responseRef, response, sessions, tickets) {
   let token = TICKET_TOKEN_RE.test(response.ticketToken || "") ? response.ticketToken : null;
   if (token) {
     const existing = await db.collection("tickets").doc(token).get();
@@ -1369,6 +1371,10 @@ async function ensureTicket(db, responseRef, response, sessions) {
         amount: Number(response.amount) || 0,
         // Multi-session events: the ticket page lists what was booked.
         ...(sessions && sessions.length ? { sessions } : {}),
+        // Ticket types: what was booked and how many people it's for.
+        ...(tickets && tickets.length
+          ? { tickets, attendees: tickets.reduce((n, t) => n + t.qty, 0) }
+          : {}),
       },
       { merge: true }
     );
@@ -1397,7 +1403,20 @@ async function sendRegistrationConfirmation(db, responseId, { force = false } = 
   // A multi-session event: the sessions booked, with dates and times taken
   // from the form rather than from what the browser wrote.
   const sessions = formSessions(form).length > 1 ? bookedSessions(form, response) : null;
-  const token = isEventForm(form) ? await ensureTicket(db, ref, response, sessions) : null;
+  // Ticket types: how many of each, by id, with names from the form.
+  const tickets =
+    cleanTicketTypes(form.ticketTypes).length && Array.isArray(response.tickets) && response.tickets.length
+      ? ticketTotal(
+          form.ticketTypes,
+          Object.fromEntries(response.tickets.map((t) => [String(t && t.id), Number(t && t.qty)]))
+        ).lines
+      : null;
+  // A free booking was written by the browser as ids and counts only; store
+  // the form's names with them, so every admin view shows what was booked.
+  if (tickets) {
+    await ref.update({ tickets, attendees: tickets.reduce((n, t) => n + t.qty, 0) });
+  }
+  const token = isEventForm(form) ? await ensureTicket(db, ref, response, sessions, tickets) : null;
   if (!force && !confirmationEnabled(form)) return { sent: false, reason: "disabled", ticketToken: token };
   if (!force && response.confirmationSentAt) return { sent: false, reason: "already-sent", ticketToken: token };
 
@@ -1461,6 +1480,7 @@ async function sendRegistrationConfirmation(db, responseId, { force = false } = 
     ticketUrl,
     amountPaid: response.paymentStatus === "paid" ? Number(response.amount) || 0 : 0,
     sessions,
+    tickets,
   });
 
   await db.collection("mail").add({
@@ -1503,14 +1523,25 @@ exports.createEventRegistration = onCall(
 
     // The amount comes from Firestore, never from the request.
     const price = Math.round(Number(form.price) || 0);
-    if (price <= 0) {
+    const types = cleanTicketTypes(form.ticketTypes);
+    if (price <= 0 && !types.some((t) => t.price > 0)) {
       throw new HttpsError("failed-precondition", "This form is free — no payment needed.");
+    }
+
+    // Ticket types (one-date events): only how many of each comes from the
+    // browser; names and prices are the form's own.
+    let booked = null;
+    if (types.length) {
+      const counts = data.tickets && typeof data.tickets === "object" && !Array.isArray(data.tickets) ? data.tickets : {};
+      booked = ticketTotal(types, counts);
+      if (booked.problem) throw new HttpsError("invalid-argument", booked.problem);
     }
 
     // An event that runs on several dates is booked by session, at the
     // form's price for each. Only the session ids come from the browser; each
-    // must be one of the form's own sessions and still to come.
-    const allSessions = formSessions(form);
+    // must be one of the form's own sessions and still to come. A form with
+    // ticket types is a one-date event, so it never gets here.
+    const allSessions = types.length ? [] : formSessions(form);
     let chosen = [];
     if (allSessions.length > 1) {
       const ids = Array.isArray(data.sessionIds)
@@ -1531,11 +1562,12 @@ exports.createEventRegistration = onCall(
     // Booking several sessions may have a set price on the form (e.g. 2 for
     // ₹350) or a percentage off (e.g. 10% for 2+); otherwise it's the
     // per-session price times the count.
-    const pricing = chosen.length
-      ? sessionPrice(price, chosen.length, form.bundlePrices, form.sessionDiscounts)
-      : { regular: price, total: price, bundled: false, percent: 0 };
-    const total = pricing.total;
-    if (total < 1 || total > 500000) {
+    const pricing = booked
+      ? { regular: booked.total, total: booked.total, bundled: false, percent: 0 }
+      : chosen.length
+        ? sessionPrice(price, chosen.length, form.bundlePrices, form.sessionDiscounts)
+        : { regular: price, total: price, bundled: false, percent: 0 };
+    if (pricing.total < 0 || pricing.total > 500000) {
       throw new HttpsError("failed-precondition", "Ticket price is out of range.");
     }
 
@@ -1587,8 +1619,38 @@ exports.createEventRegistration = onCall(
     }
     await assertCheckoutAllowed(request);
 
+    const total = pricing.total;
+    const listPrice = pricing.regular;
+
     const responseRef = db.collection("formResponses").doc();
     const ticketToken = isEventForm(form) ? newTicketToken() : null;
+    const bookingFields = {
+      ...(chosen.length ? { sessions: chosen } : {}),
+      ...(booked ? { tickets: booked.lines, attendees: booked.people } : {}),
+      ...(total !== listPrice ? { regularPrice: listPrice } : {}),
+      ...(pricing.percent ? { discountPercent: pricing.percent } : {}),
+    };
+
+    // Only free tickets chosen on a form that also sells paid ones: nothing
+    // to pay, so it's registered straight away and confirmed like any free
+    // registration (onFormResponseCreated issues the ticket and email).
+    // Anything else that comes to nothing is a misconfigured price, refused.
+    if (total < 1 && !booked) {
+      throw new HttpsError("failed-precondition", "Ticket price is out of range.");
+    }
+    if (total === 0) {
+      await responseRef.set({
+        formId,
+        formTitle: String(form.title || ""),
+        answers,
+        amount: 0,
+        ...bookingFields,
+        ...(ticketToken ? { ticketToken } : {}),
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return { free: true, ticketToken, responseId: responseRef.id };
+    }
+
     const razorpay = new Razorpay({
       key_id: razorpayKeyId.value(),
       key_secret: razorpayKeySecret.value(),
@@ -1609,9 +1671,7 @@ exports.createEventRegistration = onCall(
       formTitle: String(form.title || ""),
       answers,
       amount: total,
-      ...(chosen.length ? { sessions: chosen } : {}),
-      ...(pricing.total !== pricing.regular ? { regularPrice: pricing.regular } : {}),
-      ...(pricing.percent ? { discountPercent: pricing.percent } : {}),
+      ...bookingFields,
       paymentStatus: "pending",
       razorpayOrderId: rzpOrder.id,
       ...(ticketToken ? { ticketToken } : {}),
@@ -1628,6 +1688,7 @@ exports.createEventRegistration = onCall(
         status: "pending",
         amount: total,
         ...(chosen.length ? { sessions: chosen } : {}),
+        ...(booked ? { tickets: booked.lines, attendees: booked.people } : {}),
       });
     }
 

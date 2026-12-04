@@ -182,13 +182,31 @@ export default function FormResponsesPage() {
 
   const exportCsv = () => {
     if (!form) return;
+    // Paid events get whether each registration was paid and how much, so the
+    // sheet can be filtered by it and a SUM of the amounts gives the total
+    // collected. A free form's sheet stays as it was.
+    const paid = Number(form.price) > 0 || responses.some((r) => r.paymentStatus);
+    const paymentCells = (r: FormResponseDoc) =>
+      !r.paymentStatus
+        ? ["Free", "0"]
+        : r.paymentStatus === "paid"
+          ? ["Paid", String(r.amount ?? 0)]
+          : ["Not paid", "0"];
+    // Ticket types: what each booking was for and how many people.
+    const ticketed = responses.some((r) => r.tickets?.length);
     const headers = [
+      ...(paid ? ["Payment", "Amount paid (₹)"] : []),
+      ...(ticketed ? ["Tickets", "People"] : []),
       ...(series ? ["Sessions"] : []),
       ...form.fields.map((f) => f.label || "Untitled question"),
       "Submitted at",
     ];
     const rows = responses.map((r) => {
       const cells = [
+        ...(paid ? paymentCells(r) : []),
+        ...(ticketed
+          ? [(r.tickets ?? []).map((t) => `${t.qty} × ${t.name}`).join("; "), String(r.attendees ?? 1)]
+          : []),
         ...(series ? [sessionDates(r).join("; ")] : []),
         ...form.fields.map((field) => {
           const answer = r.answers?.find((a) => a.fieldId === field.id);
@@ -308,6 +326,11 @@ export default function FormResponsesPage() {
                           {r.paymentStatus === "paid"
                             ? `Paid ₹${(r.amount ?? 0).toLocaleString("en-IN")}`
                             : "Payment not received"}
+                        </span>
+                      )}
+                      {r.tickets && r.tickets.length > 0 && (
+                        <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-600">
+                          {r.tickets.map((t) => `${t.qty} × ${t.name}`).join(", ")}
                         </span>
                       )}
                       {series && (

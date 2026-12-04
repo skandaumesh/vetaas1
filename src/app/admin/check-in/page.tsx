@@ -268,7 +268,7 @@ export default function CheckInPage() {
           if (at) return { kind: "already" as const, name, at };
           tx.update(responseRef, { [field]: serverTimestamp() });
           tx.update(doc(db, "tickets", token), { [field]: serverTimestamp() });
-          return { kind: "ok" as const, name };
+          return { kind: "ok" as const, name, people: r.attendees ?? 1 };
         });
 
         if (outcome.kind === "other-session") {
@@ -279,7 +279,11 @@ export default function CheckInPage() {
           });
           navigator.vibrate?.([60, 60, 60]);
         } else if (outcome.kind === "ok") {
-          setResult({ tone: "ok", title: `Checked in: ${outcome.name}`, detail: "Welcome in!" });
+          setResult({
+            tone: "ok",
+            title: `Checked in: ${outcome.name}`,
+            detail: outcome.people > 1 ? `${outcome.people} people — welcome in!` : "Welcome in!",
+          });
           navigator.vibrate?.(120);
         } else if (outcome.kind === "already") {
           setResult({
@@ -453,8 +457,16 @@ export default function CheckInPage() {
                   return (
                     <li key={g.id} className="glass-card rounded-2xl px-4 py-3 flex items-center gap-3">
                       <div className="min-w-0 flex-1">
-                        <p className="font-semibold text-[#111827] truncate">{guestName(g)}</p>
+                        <p className="font-semibold text-[#111827] truncate">
+                          {guestName(g)}
+                          {(g.attendees ?? 1) > 1 && (
+                            <span className="ml-2 text-xs font-bold text-[#7C3AED]">{g.attendees} people</span>
+                          )}
+                        </p>
                         <p className="text-xs text-gray-400 truncate">
+                          {g.tickets?.length
+                            ? `${g.tickets.map((t) => `${t.qty} × ${t.name}`).join(", ")} · `
+                            : ""}
                           {[guestEmail(g), g.payerPhone].filter(Boolean).join(" · ") || "No contact details"}
                         </p>
                       </div>

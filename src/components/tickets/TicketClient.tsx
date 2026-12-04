@@ -174,6 +174,11 @@ export default function TicketClient({ token }: { token: string }) {
             <span className="font-semibold text-[#111827]">{ticket.name}</span>
           </p>
         )}
+        {ticket.tickets && ticket.tickets.length > 0 && (
+          <p className="mt-1 text-sm font-semibold text-[#111827]">
+            {ticket.tickets.map((t) => `${t.qty} × ${t.name}`).join(" · ")}
+          </p>
+        )}
       </div>
 
       <div className="px-6 py-5 mt-3 border-t border-gray-100 space-y-4">

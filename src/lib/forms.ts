@@ -63,6 +63,30 @@ export interface SessionDiscount {
   percent: number;
 }
 
+/**
+ * A kind of ticket for a one-date event — "Solo", "Bring a friend" — with a
+ * price per person. `min` is the fewest that can be booked when any are
+ * (Bring a friend: 2, you and the friend).
+ */
+export interface TicketType {
+  id: string;
+  name: string;
+  price: number;
+  description?: string;
+  min?: number;
+}
+
+/** One line of a booking: how many of which ticket, at the price when booked. */
+export interface BookedTicket {
+  id: string;
+  name: string;
+  price: number;
+  qty: number;
+}
+
+/** Most tickets of one kind, and in all, a single booking can hold. */
+export const MAX_TICKETS = 20;
+
 export interface FormDoc {
   title: string;
   description: string;
@@ -93,6 +117,12 @@ export interface FormDoc {
    * booking several. A form uses one or the other, never both.
    */
   sessionDiscounts?: SessionDiscount[];
+  /**
+   * One-date events: ticket kinds with their own price per person. When
+   * present, `price` holds the dearest of them, so a form with any paid
+   * ticket is never treated as free.
+   */
+  ticketTypes?: TicketType[];
   location?: string;
   locationNote?: string;
   hostName?: string;
@@ -150,6 +180,12 @@ export interface FormResponseDoc {
   sessions?: FormSession[];
   /** Multi-session events: when they were checked in, per session id. */
   checkIns?: Record<string, { seconds: number } | null>;
+  /** Events with ticket types: what was booked. */
+  tickets?: BookedTicket[];
+  /** How many people the booking is for (one, unless it has ticket types). */
+  attendees?: number;
+  /** The price before a multi-session discount, when one applied. */
+  regularPrice?: number;
   /** Email and phone given at Razorpay checkout, for forms that didn't ask. */
   payerEmail?: string;
   payerPhone?: string;
@@ -305,6 +341,57 @@ export function sessionPrice(
     .filter((d) => count >= d.minSessions)
     .reduce((top, d) => Math.max(top, d.percent), 0);
   return { regular, total: Math.round((regular * (100 - percent)) / 100), bundled: false, percent };
+}
+
+/**
+ * A form's ticket types, usable: a name, ₹0–₹5,00,000, a minimum of 1–20,
+ * unique ids, at most 10. Keep in sync with cleanTicketTypes in
+ * functions/registrationEmail.js.
+ */
+export function cleanTicketTypes(list?: TicketType[] | null): TicketType[] {
+  const seen = new Set<string>();
+  const out: TicketType[] = [];
+  for (const t of list ?? []) {
+    const id = String(t?.id ?? "");
+    const name = String(t?.name ?? "").trim().slice(0, 60);
+    const price = Math.round(Number(t?.price));
+    const min = Math.round(Number(t?.min ?? 1)) || 1;
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(id) || seen.has(id) || !name) continue;
+    if (!Number.isFinite(price) || price < 0 || price > 500000) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name,
+      price,
+      description: String(t?.description ?? "").trim().slice(0, 200),
+      min: Math.min(MAX_TICKETS, Math.max(1, min)),
+    });
+    if (out.length === 10) break;
+  }
+  return out;
+}
+
+/**
+ * What a ticket booking comes to. `counts` is how many of each ticket type
+ * by id; anything not a whole number, or not one of the form's types, is
+ * ignored. `problem` says why the booking can't go ahead, if it can't.
+ */
+export function ticketTotal(types: TicketType[] | null | undefined, counts: Record<string, unknown>) {
+  const lines: BookedTicket[] = [];
+  let problem = "";
+  for (const t of cleanTicketTypes(types)) {
+    const raw = Number(counts?.[t.id] ?? 0);
+    const qty = Number.isInteger(raw) && raw > 0 ? raw : 0;
+    if (qty === 0) continue;
+    if (qty > MAX_TICKETS) problem = `At most ${MAX_TICKETS} ${t.name} tickets in one booking.`;
+    else if (qty < (t.min ?? 1)) problem = `${t.name} needs at least ${t.min} tickets.`;
+    lines.push({ id: t.id, name: t.name, price: t.price, qty });
+  }
+  const people = lines.reduce((n, l) => n + l.qty, 0);
+  if (!problem && people === 0) problem = "Choose at least one ticket.";
+  if (!problem && people > MAX_TICKETS) problem = `At most ${MAX_TICKETS} tickets in one booking.`;
+  const total = lines.reduce((sum, l) => sum + l.price * l.qty, 0);
+  return { lines, people, total, problem };
 }
 
 /** "11:00 AM – 12:30 PM" from a session's 24-hour times. */

@@ -11,8 +11,12 @@ import {
   FILE_UPLOAD_ACCEPT,
   FILE_UPLOAD_MAX_BYTES,
   GRID_FIELD_TYPES,
+  MAX_TICKETS,
   cleanBundles,
   cleanDiscounts,
+  cleanTicketTypes,
+  ticketTotal,
+  type TicketType,
   emptyAnswer,
   fileNameFromPath,
   fileNameFromUrl,
@@ -65,14 +69,21 @@ const EXTENSION_TYPES: Record<string, string> = {
 };
 
 const createEventRegistration = httpsCallable<
-  { formId: string; answers: Record<string, AnswerValue>; sessionIds?: string[] },
+  {
+    formId: string;
+    answers: Record<string, AnswerValue>;
+    sessionIds?: string[];
+    tickets?: Record<string, number>;
+  },
   {
     ticketToken: string | null;
     responseId: string;
-    razorpayOrderId: string;
-    amount: number;
-    currency: string;
-    keyId: string;
+    // Only free tickets chosen: registered with nothing to pay.
+    free?: boolean;
+    razorpayOrderId?: string;
+    amount?: number;
+    currency?: string;
+    keyId?: string;
   }
 >(functions, "createEventRegistration");
 
@@ -109,6 +120,9 @@ export default function PublicFormClient({ formId }: { formId: string }) {
   // Multi-session events: the sessions ticked, by id.
   const [chosen, setChosen] = useState<string[]>([]);
   const [sessionError, setSessionError] = useState(false);
+  // Ticket types: how many of each, by id, and why the choice can't go ahead.
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [ticketError, setTicketError] = useState("");
 
   useEffect(() => {
     try {
@@ -183,10 +197,31 @@ export default function PublicFormClient({ formId }: { formId: string }) {
     series && price > 0
       ? cleanDiscounts(form?.sessionDiscounts).filter((d) => d.minSessions <= sessions.length)
       : [];
+  // Ticket types (one-date events): how many of each, priced per person —
+  // the server works out the same total from the form's own prices.
+  const types = form && !series ? cleanTicketTypes(form.ticketTypes) : [];
+  const ticketed = types.length > 0;
+  const pick = ticketed ? ticketTotal(types, counts) : null;
+  // Anything to pay at all — a form whose ticket types are all free isn't paid.
+  const paidForm = ticketed ? types.some((t) => t.price > 0) : price > 0;
+
   const pricing = series
     ? sessionPrice(price, chosenSessions.length, bundles, discounts)
     : { regular: price, total: price, bundled: false, percent: 0 };
-  const total = pricing.total;
+  const total = pick ? pick.total : pricing.total;
+
+  /** − and + on a ticket type: a minimum of 2 goes 0 → 2 and back to 0. */
+  const stepTicket = (t: TicketType, delta: 1 | -1) => {
+    setCounts((prev) => {
+      const now = prev[t.id] ?? 0;
+      const min = t.min ?? 1;
+      let next = now + delta;
+      if (delta > 0 && now === 0) next = min;
+      if (delta < 0 && now <= min) next = 0;
+      return { ...prev, [t.id]: Math.max(0, Math.min(MAX_TICKETS, next)) };
+    });
+    setTicketError("");
+  };
   // The next better deal within reach, to mention while they're choosing.
   const nextBundle = bundles.find(
     (b) => b.sessions > chosenSessions.length && b.sessions <= openSessions.length && b.price < price * b.sessions
@@ -230,7 +265,9 @@ export default function PublicFormClient({ formId }: { formId: string }) {
     });
     const noSession = series && chosenSessions.length === 0;
     setSessionError(noSession);
-    if (Object.keys(nextErrors).length > 0 || noSession) {
+    const badTickets = pick?.problem ?? "";
+    setTicketError(badTickets);
+    if (Object.keys(nextErrors).length > 0 || noSession || badTickets) {
       setErrors(nextErrors);
       return;
     }
@@ -245,7 +282,9 @@ export default function PublicFormClient({ formId }: { formId: string }) {
         } catch {}
       }
 
-      if (price > 0) {
+      // Anything that could cost money goes through the server, which also
+      // handles a booking of only free tickets on a paid form.
+      if (paidForm) {
         await payThenRegister();
         return;
       }
@@ -262,6 +301,8 @@ export default function PublicFormClient({ formId }: { formId: string }) {
           value: answers[field.id] ?? emptyAnswer(field),
         })),
         ...(token ? { ticketToken: token } : {}),
+        // Free ticket types: how many of each (names come from the form).
+        ...(pick ? { tickets: pick.lines.map((l) => ({ id: l.id, qty: l.qty })) } : {}),
         ...(series
           ? {
               sessions: chosenSessions.map((s) => ({
@@ -311,15 +352,25 @@ export default function PublicFormClient({ formId }: { formId: string }) {
         }, {}),
         // The server prices these itself, from the form.
         ...(series ? { sessionIds: chosenSessions.map((s) => s.id) } : {}),
+        ...(ticketed ? { tickets: counts } : {}),
       });
 
+      // Only free tickets chosen: registered already, nothing to pay.
+      if (order.free) {
+        markResponded();
+        rememberTicket(order.ticketToken);
+        setSubmitted(true);
+        setSubmitting(false);
+        return;
+      }
+
       const rzp = openRazorpay({
-        key: order.keyId,
-        amount: order.amount,
-        currency: order.currency,
+        key: order.keyId ?? "",
+        amount: order.amount ?? 0,
+        currency: order.currency ?? "INR",
         name: form.hostName?.trim() || "Vetaas Education Foundation",
         description: form.title || "Event registration",
-        order_id: order.razorpayOrderId,
+        order_id: order.razorpayOrderId ?? "",
         theme: { color: "#7C3AED" },
         handler: async (response) => {
           try {
@@ -623,6 +674,65 @@ export default function PublicFormClient({ formId }: { formId: string }) {
         </div>
 
         <div className="px-6 py-5 overflow-y-auto space-y-6">
+          {ticketed && (
+            <fieldset>
+              <legend className="block text-lg font-bold text-[#111827] mb-2">Pick your tickets</legend>
+              <div className="divide-y divide-gray-100 border-y border-gray-100">
+                {types.map((t) => {
+                  const n = counts[t.id] ?? 0;
+                  return (
+                    <div key={t.id} className="flex items-start justify-between gap-4 py-4">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-[#111827]">{t.name}</p>
+                        <p className="text-lg font-bold text-[#111827] tabular-nums">
+                          {t.price > 0 ? fmtPrice(t.price) : "Free"}
+                        </p>
+                        {(t.description || (t.min ?? 1) > 1) && (
+                          <p className="text-sm text-gray-500 mt-0.5">
+                            {[t.description, (t.min ?? 1) > 1 ? `Min ${t.min} tickets` : ""].filter(Boolean).join(" · ")}
+                          </p>
+                        )}
+                      </div>
+                      <div className="shrink-0 flex items-center gap-1 rounded-xl border-2 border-[#7C3AED] p-1">
+                        <button
+                          type="button"
+                          onClick={() => stepTicket(t, -1)}
+                          disabled={n === 0}
+                          aria-label={`One less ${t.name}`}
+                          className="w-9 h-9 rounded-lg flex items-center justify-center text-lg font-bold bg-gray-100 text-gray-500 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          −
+                        </button>
+                        <span className="w-8 text-center font-bold tabular-nums" aria-live="polite">{n}</span>
+                        <button
+                          type="button"
+                          onClick={() => stepTicket(t, 1)}
+                          disabled={n >= MAX_TICKETS}
+                          aria-label={`One more ${t.name}`}
+                          className="w-9 h-9 rounded-lg flex items-center justify-center text-lg font-bold bg-violet-100 text-[#7C3AED] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {pick && pick.people > 0 && (
+                <p className="text-sm text-gray-600 mt-3">
+                  {pick.people} ticket{pick.people === 1 ? "" : "s"}
+                  {pick.total > 0 ? (
+                    <>
+                      {" "}· <span className="font-bold text-[#111827]">{fmtPrice(pick.total)}</span>
+                    </>
+                  ) : (
+                    " · Free"
+                  )}
+                </p>
+              )}
+              {ticketError && <p className="text-xs font-semibold text-red-500 mt-2">{ticketError}</p>}
+            </fieldset>
+          )}
           {series && (
             <fieldset>
               <legend className="block text-sm font-bold text-[#111827] mb-1">
@@ -736,11 +846,17 @@ export default function PublicFormClient({ formId }: { formId: string }) {
             className="inline-flex items-center justify-center gap-2 flex-grow px-8 py-3 bg-[#7C3AED] text-white font-bold rounded-lg hover:bg-[#6D28D9] transition-colors disabled:opacity-60 cursor-pointer"
           >
             {submitting && <Loader2 size={16} className="animate-spin" />}
-            {price > 0
-              ? series && chosenSessions.length === 0
-                ? "Choose your sessions"
-                : `Pay ${fmtPrice(total)} & register`
-              : "Submit"}
+            {ticketed
+              ? !pick || pick.people === 0
+                ? "Choose your tickets"
+                : pick.total > 0
+                  ? `Pay ${fmtPrice(total)} & register`
+                  : "Register"
+              : price > 0
+                ? series && chosenSessions.length === 0
+                  ? "Choose your sessions"
+                  : `Pay ${fmtPrice(total)} & register`
+                : "Submit"}
           </button>
           {submitError && (
             <span className="text-sm font-semibold text-red-500">Try again.</span>
@@ -850,7 +966,26 @@ export default function PublicFormClient({ formId }: { formId: string }) {
             <p className="text-sm font-bold text-[#111827]">Registration</p>
           </div>
           <div className="p-6">
-            {price > 0 && (
+            {ticketed && (
+              <div className="pb-4 mb-4 border-b border-gray-100 space-y-2.5">
+                {types.map((t) => (
+                  <div key={t.id}>
+                    <div className="flex items-baseline justify-between gap-4">
+                      <span className="text-sm font-semibold text-[#111827]">{t.name}</span>
+                      <span className="text-lg font-bold text-[#111827] tabular-nums">
+                        {t.price > 0 ? fmtPrice(t.price) : "Free"}
+                      </span>
+                    </div>
+                    {(t.description || (t.min ?? 1) > 1) && (
+                      <p className="text-xs text-gray-500">
+                        {[t.description, (t.min ?? 1) > 1 ? `Min ${t.min} tickets` : ""].filter(Boolean).join(" · ")}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            {price > 0 && !ticketed && (
               <div className="flex items-baseline justify-between gap-4 pb-4 mb-4 border-b border-gray-100">
                 <span className="text-sm font-medium text-gray-500">
                   {series ? "Per session" : "Ticket"}

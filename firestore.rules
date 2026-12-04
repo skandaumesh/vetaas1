@@ -93,7 +93,7 @@ service cloud.firestore {
     // free response can't be forged to look paid).
     match /formResponses/{responseId} {
       allow create: if request.auth != null
-        && request.resource.data.keys().hasOnly(['formId', 'formTitle', 'answers', 'ticketToken', 'sessions', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['formId', 'formTitle', 'answers', 'ticketToken', 'sessions', 'tickets', 'createdAt'])
         && request.resource.data.formId is string
         && request.resource.data.formId.size() < 60
         && request.resource.data.formTitle is string
@@ -104,6 +104,10 @@ service cloud.firestore {
         // used — dates and times are always read back from the form.
         && (!('sessions' in request.resource.data)
           || (request.resource.data.sessions is list && request.resource.data.sessions.size() <= 100))
+        // Free ticket types: how many of each. Names and prices are always
+        // read back from the form.
+        && (!('tickets' in request.resource.data)
+          || (request.resource.data.tickets is list && request.resource.data.tickets.size() <= 10))
         && !('paymentStatus' in request.resource.data)
         && !('amount' in request.resource.data)
         && !('razorpayOrderId' in request.resource.data)

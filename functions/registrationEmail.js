@@ -187,6 +187,51 @@ function sessionPrice(price, count, bundles, discounts) {
   return { regular, total: Math.round((regular * (100 - percent)) / 100), bundled: false, percent };
 }
 
+const MAX_TICKETS = 20;
+
+/** Mirrors cleanTicketTypes in src/lib/forms.ts. */
+function cleanTicketTypes(list) {
+  const seen = new Set();
+  const out = [];
+  for (const t of Array.isArray(list) ? list : []) {
+    const id = String((t && t.id) || "");
+    const name = String((t && t.name) || "").trim().slice(0, 60);
+    const price = Math.round(Number(t && t.price));
+    const min = Math.round(Number(t && t.min != null ? t.min : 1)) || 1;
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(id) || seen.has(id) || !name) continue;
+    if (!Number.isFinite(price) || price < 0 || price > 500000) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name,
+      price,
+      description: String((t && t.description) || "").trim().slice(0, 200),
+      min: Math.min(MAX_TICKETS, Math.max(1, min)),
+    });
+    if (out.length === 10) break;
+  }
+  return out;
+}
+
+/** Mirrors ticketTotal in src/lib/forms.ts — the browser shows what this charges. */
+function ticketTotal(types, counts) {
+  const lines = [];
+  let problem = "";
+  for (const t of cleanTicketTypes(types)) {
+    const raw = Number(counts && counts[t.id] != null ? counts[t.id] : 0);
+    const qty = Number.isInteger(raw) && raw > 0 ? raw : 0;
+    if (qty === 0) continue;
+    if (qty > MAX_TICKETS) problem = `At most ${MAX_TICKETS} ${t.name} tickets in one booking.`;
+    else if (qty < (t.min || 1)) problem = `${t.name} needs at least ${t.min} tickets.`;
+    lines.push({ id: t.id, name: t.name, price: t.price, qty });
+  }
+  const people = lines.reduce((n, l) => n + l.qty, 0);
+  if (!problem && people === 0) problem = "Choose at least one ticket.";
+  if (!problem && people > MAX_TICKETS) problem = `At most ${MAX_TICKETS} tickets in one booking.`;
+  const total = lines.reduce((sum, l) => sum + l.price * l.qty, 0);
+  return { lines, people, total, problem };
+}
+
 /** One session's timing, in the same shape as a one-date form's. */
 const sessionTiming = (s) => eventTiming({ eventDate: s.date, eventStart: s.start, eventEnd: s.end });
 
@@ -278,8 +323,9 @@ const nl2br = (s) => escapeHtml(s).replace(/\r?\n/g, "<br />");
  * @param {string} [p.ticketUrl] present for events
  * @param {number} [p.amountPaid] rupees, for paid registrations
  * @param {Array}  [p.sessions]   the sessions booked, for a multi-session event
+ * @param {Array}  [p.tickets]    the tickets booked ({ name, qty }), for ticket types
  */
-function buildRegistrationEmail({ form, formId, ticketUrl, amountPaid, sessions }) {
+function buildRegistrationEmail({ form, formId, ticketUrl, amountPaid, sessions, tickets }) {
   const title = (form.title || "").trim() || "Vetaas event";
   const eventUrl = `${SITE_URL}/forms/${formId}`;
   const isEvent = isEventForm(form);
@@ -345,10 +391,17 @@ function buildRegistrationEmail({ form, formId, ticketUrl, amountPaid, sessions 
             : "")
       );
   }
+  const ticketLines = (tickets || []).map((t) => `${t.qty} × ${t.name}`);
+  if (ticketLines.length) {
+    rows +=
+      '<tr><td style="padding-top:14px;">' +
+      p(ticketLines.map(escapeHtml).join("<br />"), "font-size:15px;font-weight:bold;color:#111827;line-height:1.6;") +
+      "</td></tr>";
+  }
   if (amountPaid > 0) {
     rows +=
       '<tr><td style="padding-top:14px;">' +
-      p(`Ticket &middot; ${inr(amountPaid)} paid`, "font-size:14px;color:#6b7280;") +
+      p(`${ticketLines.length ? "Total" : "Ticket"} &middot; ${inr(amountPaid)} paid`, "font-size:14px;color:#6b7280;") +
       "</td></tr>";
   }
 
@@ -403,7 +456,8 @@ function buildRegistrationEmail({ form, formId, ticketUrl, amountPaid, sessions 
     ...(isEvent && form.location
       ? [form.location.trim(), ...(form.locationNote ? [form.locationNote.trim()] : []), ...(maps ? [maps] : [])]
       : []),
-    ...(amountPaid > 0 ? [`Ticket - ${inr(amountPaid)} paid`] : []),
+    ...ticketLines,
+    ...(amountPaid > 0 ? [`${ticketLines.length ? "Total" : "Ticket"} - ${inr(amountPaid)} paid`] : []),
     "",
     ...(message ? [message, ""] : []),
     ...(ticketUrl ? [`View event: ${eventUrl}`, `My ticket: ${ticketUrl}`, ""] : []),
@@ -421,6 +475,8 @@ module.exports = {
   formSessions,
   bookedSessions,
   sessionPrice,
+  cleanTicketTypes,
+  ticketTotal,
   isEventForm,
   confirmationEnabled,
   registrantEmail,

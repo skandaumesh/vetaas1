@@ -27,6 +27,7 @@ import {
   OPTION_FIELD_TYPES,
   cleanBundles,
   cleanDiscounts,
+  cleanTicketTypes,
   emptyField,
   formSessions,
   newFieldId,
@@ -39,6 +40,7 @@ import {
   type FormSession,
   type SessionBundle,
   type SessionDiscount,
+  type TicketType,
 } from "@/lib/forms";
 import { formAsksForEmail } from "@/lib/tickets";
 import {
@@ -115,6 +117,27 @@ const bundlesFrom = (typed: Record<string, string>): SessionBundle[] =>
     .filter(([, price]) => String(price).trim() !== "")
     .map(([sessions, price]) => ({ sessions: Number(sessions), price: Number(price) }));
 
+/** A ticket type as the builder holds it: numbers kept as typed. */
+type TypedTicket = { id: string; name: string; price: string; description: string; min: string };
+
+const typedTicket = (t: TicketType): TypedTicket => ({
+  id: t.id,
+  name: t.name,
+  price: String(t.price),
+  description: t.description ?? "",
+  min: String(t.min ?? 1),
+});
+
+/** The builder's typed ticket types as the stored shape. */
+const ticketsFrom = (typed: TypedTicket[]): TicketType[] =>
+  typed.map((t) => ({
+    id: t.id,
+    name: t.name,
+    price: t.price.trim() === "" ? NaN : Number(t.price),
+    description: t.description,
+    min: Number(t.min) || 1,
+  }));
+
 /** The builder's typed percentage rules as the stored shape. */
 const discountsFrom = (typed: { minSessions: string; percent: string }[]): SessionDiscount[] =>
   typed.map((d) => ({ minSessions: Number(d.minSessions), percent: Number(d.percent) }));
@@ -161,6 +184,8 @@ export default function EditFormPage() {
   const [sessionDiscounts, setSessionDiscounts] = useState<{ minSessions: string; percent: string }[]>([]);
   // Which of the two a paid series uses. Only that one is saved.
   const [priceMode, setPriceMode] = useState<"set" | "percent">("set");
+  // One-date events: named tickets with their own price — kept as typed until saved.
+  const [ticketTypes, setTicketTypes] = useState<TypedTicket[]>([]);
   const [location, setLocation] = useState("");
   const [locationNote, setLocationNote] = useState("");
   const [hostName, setHostName] = useState("");
@@ -205,6 +230,7 @@ export default function EditFormPage() {
       bundlePrices,
       sessionDiscounts,
       priceMode,
+      ticketTypes,
       location,
       locationNote,
       hostName,
@@ -229,6 +255,7 @@ export default function EditFormPage() {
       bundlePrices,
       sessionDiscounts,
       priceMode,
+      ticketTypes,
       location,
       locationNote,
       hostName,
@@ -256,6 +283,7 @@ export default function EditFormPage() {
     setBundlePrices(w.bundlePrices ?? {});
     setSessionDiscounts(w.sessionDiscounts ?? []);
     setPriceMode(w.priceMode ?? "set");
+    setTicketTypes(w.ticketTypes ?? []);
     setLocation(w.location);
     setLocationNote(w.locationNote);
     setHostName(w.hostName);
@@ -306,12 +334,15 @@ export default function EditFormPage() {
             percent: String(d.percent),
           }))
         : [];
-    if (all.length === 0) return { ...w, moreSessions: [], bundlePrices, sessionDiscounts };
+    // Ticket types are for one-date events; a series is priced by session.
+    const ticketTypes = all.length > 1 ? [] : cleanTicketTypes(ticketsFrom(w.ticketTypes)).map(typedTicket);
+    if (all.length === 0) return { ...w, moreSessions: [], bundlePrices, sessionDiscounts, ticketTypes };
     const [first, ...rest] = all;
     return {
       ...w,
       bundlePrices,
       sessionDiscounts,
+      ticketTypes,
       eventDate: first.date,
       eventStart: first.start ?? "",
       eventEnd: first.end ?? "",
@@ -351,6 +382,22 @@ export default function EditFormPage() {
   const removeDiscount = (index: number) =>
     setSessionDiscounts((prev) => prev.filter((_, i) => i !== index));
 
+  // The first ticket type starts from the form's single price, so switching
+  // to ticket types doesn't lose what was typed.
+  const addTicketType = () =>
+    setTicketTypes((prev) => [
+      ...prev,
+      prev.length === 0
+        ? { id: newFieldId(), name: "Solo", price: price || "", description: "", min: "1" }
+        : { id: newFieldId(), name: "", price: "", description: "", min: "1" },
+    ]);
+
+  const updateTicketType = (index: number, patch: Partial<TypedTicket>) =>
+    setTicketTypes((prev) => prev.map((t, i) => (i === index ? { ...t, ...patch } : t)));
+
+  const removeTicketType = (index: number) =>
+    setTicketTypes((prev) => prev.filter((_, i) => i !== index));
+
   useEffect(() => {
     if (!user) return;
     (async () => {
@@ -383,6 +430,7 @@ export default function EditFormPage() {
           })),
           // A form saved with percentage rules opens on them; otherwise set prices.
           priceMode: cleanDiscounts(data.sessionDiscounts).length > 0 ? "percent" : "set",
+          ticketTypes: cleanTicketTypes(data.ticketTypes).map(typedTicket),
           location: data.location ?? "",
           locationNote: data.locationNote ?? "",
           hostName: data.hostName ?? "",
@@ -614,11 +662,18 @@ export default function EditFormPage() {
         // Only the chosen way of pricing several sessions is kept.
         bundlePrices: Object.keys(w.bundlePrices).length ? bundlesFrom(w.bundlePrices) : deleteField(),
         sessionDiscounts: w.sessionDiscounts.length ? discountsFrom(w.sessionDiscounts) : deleteField(),
+        ticketTypes: w.ticketTypes.length ? ticketsFrom(w.ticketTypes) : deleteField(),
+        // The regulars' discount was tried and dropped; clear any setting it left.
+        noRegularsDiscount: deleteField(),
         location: location.trim(),
         locationNote: locationNote.trim(),
         hostName: hostName.trim(),
         ctaLabel: ctaLabel.trim(),
-        price: Math.max(0, Math.round(Number(price) || 0)),
+        // With ticket types, the dearest of them — so a form selling any paid
+        // ticket is never treated as free, and people can't skip paying.
+        price: w.ticketTypes.length
+          ? Math.max(0, ...ticketsFrom(w.ticketTypes).map((t) => t.price))
+          : Math.max(0, Math.round(Number(price) || 0)),
         mapUrl: cleanMapUrl,
         confirmationEmail: confirmationEmail ?? isEvent,
         emailSubject: emailSubject.trim(),
@@ -978,14 +1033,21 @@ export default function EditFormPage() {
           ))}
 
           <div className="mb-5">
-            <button
-              type="button"
-              onClick={addSession}
-              className="inline-flex items-center gap-1.5 text-xs font-bold text-[#7C3AED] hover:underline cursor-pointer"
-            >
-              <Plus size={14} />
-              {moreSessions.length > 0 ? "Add another session" : "Runs more than once? Add another session"}
-            </button>
+            {ticketTypes.length > 0 && !isSeriesNow ? (
+              <p className="text-xs text-slate-400 leading-relaxed">
+                This event has ticket types, so it runs on one date. To run it as several sessions,
+                remove the ticket types under the price first.
+              </p>
+            ) : (
+              <button
+                type="button"
+                onClick={addSession}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-[#7C3AED] hover:underline cursor-pointer"
+              >
+                <Plus size={14} />
+                {moreSessions.length > 0 ? "Add another session" : "Runs more than once? Add another session"}
+              </button>
+            )}
             {isSeriesNow && (
               <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
                 {sessionCount} sessions. People pick the sessions they want
@@ -1069,6 +1131,8 @@ export default function EditFormPage() {
           </div>
 
           <div className="mt-4 pt-4 border-t border-gray-100">
+            {ticketTypes.length === 0 && (
+            <>
             <label className="block max-w-xs">
               <span className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1.5">
                 {isSeriesNow ? "Price per session (₹)" : "Ticket price (₹)"}
@@ -1090,6 +1154,105 @@ export default function EditFormPage() {
                   : `People pay ₹${Number(price).toLocaleString("en-IN")} through Razorpay before their place is confirmed. Money settles to the Vetaas account.`
                 : "Leave at 0 for a free event — people just fill the form."}
             </p>
+            </>
+            )}
+
+            {/* Ticket types — one-date events: Solo ₹599, Bring a friend ₹499 (min 2)… */}
+            {!isSeriesNow && (
+              <div className={ticketTypes.length ? "" : "mt-4"}>
+                {ticketTypes.length > 0 && (
+                  <>
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1">
+                      Ticket types
+                    </p>
+                    <p className="text-xs text-slate-400 mb-3 leading-relaxed">
+                      People choose how many of each. Prices are per person; set a minimum for
+                      tickets like &quot;Bring a friend&quot; that need 2 or more.
+                    </p>
+                  </>
+                )}
+                <div className="space-y-3">
+                  {ticketTypes.map((t, i) => {
+                    const bad =
+                      !t.name.trim() || t.price.trim() === "" || cleanTicketTypes(ticketsFrom([t])).length === 0;
+                    return (
+                      <div key={t.id} className="rounded-xl border border-gray-200 bg-white/60 p-3">
+                        <div className="grid grid-cols-[1fr_auto] sm:grid-cols-[1fr_7rem_5rem_auto] gap-2 items-end">
+                          <label className="block col-span-1">
+                            <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400 mb-1">Name</span>
+                            <input
+                              value={t.name}
+                              onChange={(e) => updateTicketType(i, { name: e.target.value })}
+                              placeholder="Solo"
+                              maxLength={60}
+                              className="glass-input w-full rounded-lg px-3 py-1.5 text-sm text-gray-700 placeholder:text-gray-300"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => removeTicketType(i)}
+                            aria-label={`Remove ${t.name || "this ticket type"}`}
+                            className="sm:order-last w-8 h-8 mb-0.5 rounded-full flex items-center justify-center text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors cursor-pointer"
+                          >
+                            <X size={15} />
+                          </button>
+                          <label className="block">
+                            <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400 mb-1">Price ₹</span>
+                            <input
+                              type="number"
+                              min={0}
+                              step={1}
+                              value={t.price}
+                              onChange={(e) => updateTicketType(i, { price: e.target.value })}
+                              placeholder="e.g. 599"
+                              className="glass-input w-full rounded-lg px-3 py-1.5 text-sm text-gray-700 placeholder:text-gray-300"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400 mb-1">Min</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={20}
+                              step={1}
+                              value={t.min}
+                              onChange={(e) => updateTicketType(i, { min: e.target.value })}
+                              className="glass-input w-full rounded-lg px-3 py-1.5 text-sm text-gray-700"
+                            />
+                          </label>
+                        </div>
+                        <input
+                          value={t.description}
+                          onChange={(e) => updateTicketType(i, { description: e.target.value })}
+                          placeholder="What's included (optional) — e.g. refreshments, art supplies"
+                          maxLength={200}
+                          className="glass-input w-full rounded-lg px-3 py-1.5 mt-2 text-sm text-gray-700 placeholder:text-gray-300"
+                        />
+                        {bad && (
+                          <p className="text-xs text-amber-600 mt-1.5">
+                            {!t.name.trim()
+                              ? "Give this ticket a name — otherwise it's left out."
+                              : t.price.trim() === ""
+                                ? "Type a price for this ticket (0 if it's free) — otherwise it's left out."
+                                : "Use a whole amount in rupees — otherwise this ticket is left out."}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                {ticketTypes.length < 10 && (
+                  <button
+                    type="button"
+                    onClick={addTicketType}
+                    className="inline-flex items-center gap-1.5 mt-3 text-xs font-bold text-[#7C3AED] hover:underline cursor-pointer"
+                  >
+                    <Plus size={14} />
+                    {ticketTypes.length ? "Add another ticket type" : "Different ticket types? e.g. Solo, Bring a friend"}
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* A set price for booking 2, 3… sessions of a paid series */}
             {isSeriesNow && Number(price) > 0 && (
