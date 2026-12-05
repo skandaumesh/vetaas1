@@ -29,6 +29,13 @@ import { parseLumaUrl, initLumaCheckout, formatEventDateRange } from "@/lib/luma
 const cardAspect = (event: { imageAspect?: number }) =>
   String(Math.max(1.4, Number(event.imageAspect) || 16 / 10));
 
+/** "11:00 AM - 1:00 PM" → minutes past midnight of the start; no time sorts first. */
+function startMinutes(slot?: string): number {
+  const m = /(\d{1,2}):(\d{2})\s*(AM|PM)/i.exec(slot ?? "");
+  if (!m) return 0;
+  return ((Number(m[1]) % 12) + (m[3].toUpperCase() === "PM" ? 12 : 0)) * 60 + Number(m[2]);
+}
+
 export default function EventsClient() {
   const [events, setEvents] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -102,7 +109,15 @@ export default function EventsClient() {
 
   // A cancelled event comes off the website entirely.
   const liveEvents = events.filter((e) => !e.cancelled);
-  const upcomingEvents = liveEvents.filter((e) => !isCompleted(e));
+  // Coming up: the soonest first, and on the same day the earliest start.
+  // (Past events keep the newest-first order they were loaded in.)
+  const upcomingEvents = liveEvents
+    .filter((e) => !isCompleted(e))
+    .sort(
+      (a, b) =>
+        new Date(a.date).getTime() - new Date(b.date).getTime() ||
+        startMinutes(a.timeSlot) - startMinutes(b.timeSlot)
+    );
   const pastEvents = liveEvents.filter((e) => isCompleted(e));
 
   // Initialize Luma checkout widget and dynamic script binding
